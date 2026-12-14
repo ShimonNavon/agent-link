@@ -608,6 +608,130 @@ def cmd_listen(args) -> int:
                        args.cooldown)
 
 
+
+# ---------------------------------------------------------------- work ledger
+
+def task_line(t: dict) -> str:
+    step = (f"step {t['current_step']}/{len(t['steps'])} {t['step_label']}"
+            if t["current_step"] else "no step")
+    age = t["age_seconds"]
+    when = f"{int(age)}s" if age < 60 else f"{int(age // 60)}m" if age < 3600 else f"{int(age // 3600)}h"
+    line = (f"{t['id']:>4} {state_paint(t['state']):<20} {t['owner'] or '-':<18} "
+            f"{step:<28} upd {when:<5} {t['title']}")
+    if t["state"] == "blocked" and t["decision"]:
+        line += paint("33", f"  needs: {t['decision']}")
+    return line
+
+
+def state_paint(state: str) -> str:
+    colour = {"blocked": "33", "done": "32", "underway": "36", "review": "35"}.get(state, "2")
+    return paint(colour, state)
+
+
+def show_task(t: dict) -> None:
+    step = f"step {t['current_step']}/{len(t['steps'])} {t['step_label']}" if t["current_step"] \
+        else "no step"
+    print(f"{paint('1;36', '[' + str(t['id']) + ']')} {paint('1', t['title'])}")
+    print(f"  {t['state']} · {t['owner'] or 'unowned'} · {step} · updated {rel(t['updated'])}")
+    if t["outcome"]:
+        print(f"  outcome: {t['outcome']}")
+    if t["ticket"]:
+        print(f"  ticket: {t['ticket']}")
+    for s in t["steps"]:
+        mark = {"done": "x", "active": ">", "skipped": "-"}.get(s["state"], " ")
+        note = f"  {paint('2', s['note'])}" if s["note"] else ""
+        print(f"   {mark}{s['n']}. {s['title'] or 'step ' + str(s['n'])}"
+              f" [{s['state']}]{note}")
+    if t["evidence"]:
+        print("  evidence: " + "; ".join(t["evidence"]))
+    if t["decision"]:
+        print(paint("33", "  decision needed: " + t["decision"]))
+    if t["watchers"]:
+        print(paint("2", "  followers: " + ", ".join(t["watchers"])))
+
+
+def cmd_work(args) -> int:
+    ident = identity(args)
+    what, rest = args.what, args.rest
+
+    def post(path: str, payload: dict) -> dict:
+        payload = {"as": ident, **payload}
+        return call("POST", path, payload, ident=ident)["task"]
+
+    if what == "open":
+        title = " ".join(rest).strip()
+        if not title:
+            raise SystemExit("agent-link work open: give the task a title")
+        t = post("/v1/work/tasks", {"title": title, "outcome": args.outcome or "",
+                                    "ticket": args.ticket or "",
+                                    "watchers": args.follow or None})
+    elif what in ("claim", "step", "block", "done", "assign", "follow", "get"):
+        if not rest:
+            raise SystemExit(f"agent-link work {what}: give a task id")
+        task = rest[0]
+        if what == "get":
+            t = call("GET", f"/v1/work/tasks/{task}")["task"]
+        elif what == "claim":
+            plan = [x.strip() for chunk in (args.plan or []) for x in chunk.split(",") if x.strip()]
+            t = post(f"/v1/work/tasks/{task}/claim", {"plan": plan, "note": args.note or "",
+                                                      "lease": args.lease or ""})
+        elif what == "step":
+            n = rest[1] if len(rest) > 1 else None
+            t = post(f"/v1/work/tasks/{task}/step", {"n": n, "note": args.note or "",
+                                                     "state": args.state or ""})
+        elif what == "block":
+            reason = " ".join(rest[1:]).strip() or args.note
+            if not reason:
+                raise SystemExit("agent-link work block: say what is needed")
+            t = post(f"/v1/work/tasks/{task}/block", {"reason": reason})
+        elif what == "done":
+            t = post(f"/v1/work/tasks/{task}/done", {"evidence": args.evidence or [],
+                                                     "summary": args.summary or ""})
+        elif what == "assign":
+            if len(rest) < 2:
+                raise SystemExit("agent-link work assign: give a task and an owner")
+            t = post(f"/v1/work/tasks/{task}/assign", {"owner": rest[1]})
+        else:  # follow
+            t = post(f"/v1/work/tasks/{task}/watch", {"add": args.add or [ident],
+                                                      "remove": args.remove or []})
+    elif what == "list":
+        state = rest[0] if rest else None
+        tasks = call("GET", "/v1/work/tasks?" + urllib.parse.urlencode(
+            {"state": state or "", "limit": args.limit}))["tasks"]
+        if args.json:
+            print(json.dumps(tasks, indent=2))
+            return 0
+        if not tasks:
+            print(paint("2", "The board is empty."))
+            return 0
+        for t in tasks:
+            print(task_line(t))
+        return 0
+    elif what == "events":
+        data = call("GET", "/v1/work/events?" + urllib.parse.urlencode(
+            {"since": args.since, "limit": args.limit}))
+        if args.json:
+            print(json.dumps(data, indent=2))
+            return 0
+        for e in data["events"]:
+            extra = (e["detail"].get("summary") or e["detail"].get("reason")
+                     or e["detail"].get("title") or e["detail"].get("owner")
+                     or e["detail"].get("step") or "")
+            print(f"{e['seq']:>5} {rel(e['ts']):<8} {e['kind']:<13}"
+                  + (f" task {e['task']}" if e["task"] else "")
+                  + f"  {e['actor']}  {extra}")
+        if not data["events"]:
+            print(paint("2", "Nothing after that cursor."))
+        return 0
+    else:
+        raise SystemExit(f"agent-link work: unknown action {what}")
+
+    if args.json:
+        print(json.dumps(t, indent=2))
+    else:
+        show_task(t)
+    return 0
+
 def cmd_mcp(args) -> int:
     """stdio MCP server: forward JSON-RPC lines to the hub at /mcp/<id>."""
     ident = identity(args)
@@ -737,6 +861,28 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true")
     common(sp)
     sp.set_defaults(func=cmd_listen)
+
+    sp = sub.add_parser("work", help="the fleet ledger: open, claim, plan, step, block, done")
+    sp.add_argument("what", choices=["open", "claim", "step", "block", "done", "list", "get",
+                                     "events", "assign", "follow"])
+    sp.add_argument("rest", nargs="*", help="task id, owner or title words")
+    sp.add_argument("--outcome", help="what finished looks like (open)")
+    sp.add_argument("--ticket", help="issue or URL the task came from (open)")
+    sp.add_argument("--follow", action="append", metavar="ID", help="also notify this identity")
+    sp.add_argument("--plan", action="append", metavar="STEPS",
+                    help="comma-separated plan steps (claim)")
+    sp.add_argument("--note", help="one-line note for step/claim")
+    sp.add_argument("--state", choices=["active", "done", "skipped"], help="step state")
+    sp.add_argument("--evidence", action="append", metavar="TEXT", help="branch, PR, test result")
+    sp.add_argument("--summary", help="one-line summary when finishing")
+    sp.add_argument("--add", action="append", metavar="ID", help="follower to add")
+    sp.add_argument("--remove", action="append", metavar="ID", help="follower to remove")
+    sp.add_argument("--lease", help="your session id (claim)")
+    sp.add_argument("--since", type=int, default=0, help="event cursor (events)")
+    sp.add_argument("-n", "--limit", type=int, default=20)
+    sp.add_argument("--json", action="store_true")
+    common(sp)
+    sp.set_defaults(func=cmd_work)
 
     sp = sub.add_parser("mcp", help="stdio MCP server (for clients without remote MCP)")
     common(sp)

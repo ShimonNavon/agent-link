@@ -82,7 +82,7 @@ class HubTest(unittest.TestCase):
         self.assertEqual(init["result"]["serverInfo"]["name"], "agent-link")
         tools = http("POST", "/mcp/t3-claude", {"jsonrpc": "2.0", "id": 2,
                                                  "method": "tools/list"})["result"]["tools"]
-        self.assertEqual(len(tools), 8)
+        self.assertEqual(len(tools), 18)
         sent = http("POST", "/mcp/t3-claude", {
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
             "params": {"name": "link_send", "arguments": {"to": "t3-hermes", "message": "ping"}}})
@@ -160,6 +160,71 @@ class HubTest(unittest.TestCase):
         self.assertEqual(m["picked_up_by"], "tb-far")
         self.assertEqual(m["picked_up_via"], "listener")
         self.assertIsNotNone(m["picked_up_at"])
+
+    def test_work_ledger(self):
+        t = http("POST", "/v1/work/tasks", {"as": "l-mac", "title": "fleet ledger",
+                                            "outcome": "the board shows current steps",
+                                            "ticket": "agent-link#3",
+                                            "watchers": ["l-mac", "l-boss"]})["task"]
+        self.assertEqual(t["state"], "queued")
+        self.assertEqual(t["current_step"], None)
+        claimed = http("POST", f"/v1/work/tasks/{t['id']}/claim", {
+            "as": "l-agent", "lease": "ses_1",
+            "plan": ["read issue", "implement", "tests"]})["task"]
+        self.assertEqual(claimed["owner"], "l-agent")
+        self.assertEqual(claimed["state"], "underway")
+        self.assertEqual(claimed["current_step"], 1)
+        self.assertEqual([s["state"] for s in claimed["steps"]],
+                         ["active", "pending", "pending"])
+        # a second session may not silently take the same task
+        try:
+            http("POST", f"/v1/work/tasks/{t['id']}/claim", {
+                "as": "l-other", "lease": "ses_2", "plan": ["sneak in"]})
+            self.fail("a second session claimed a live lease")
+        except urllib.error.HTTPError as exc:
+            self.assertEqual(exc.code, 400)
+            self.assertIn("claimed by l-agent", json.loads(exc.read())["error"])
+            exc.close()
+        stepped = http("POST", f"/v1/work/tasks/{t['id']}/step", {
+            "as": "l-agent", "note": "branch feat/work-ledger"})["task"]
+        self.assertEqual(stepped["current_step"], 2)
+        self.assertEqual([s["state"] for s in stepped["steps"]],
+                         ["done", "active", "pending"])
+        blocked = http("POST", f"/v1/work/tasks/{t['id']}/block", {
+            "as": "l-agent", "reason": "deploy now or after review?"})["task"]
+        self.assertEqual(blocked["state"], "blocked")
+        self.assertIn("deploy now", blocked["decision"])
+        listed = http("GET", "/v1/work/tasks?state=blocked")["tasks"]
+        self.assertIn(t["id"], [x["id"] for x in listed])
+        done = http("POST", f"/v1/work/tasks/{t['id']}/done", {
+            "as": "l-agent", "evidence": ["branch feat/work-ledger", "tests 11/11"],
+            "summary": "ledger core in place"})["task"]
+        self.assertEqual(done["state"], "done")
+        self.assertEqual(len(done["evidence"]), 2)
+        kinds = [e["kind"] for e in http("GET", "/v1/work/events?since=0")["events"]]
+        for kind in ("task.opened", "task.claimed", "step.active", "task.blocked",
+                     "task.done"):
+            self.assertIn(kind, kinds)
+        # followers were told as it went, from the ledger, without polling
+        told = [m for m in http("GET", "/v1/messages?as=l-boss&unread=1")["messages"]
+                if m["kind"] == "status" and "fleet ledger" in m["subject"]]
+        self.assertGreaterEqual(len(told), 3, "claim, step, block, done should notify a follower")
+        self.assertTrue(any("DONE" in m["body"] for m in told))
+        # and the same records are reachable over MCP for the coordinator
+        board = http("POST", "/mcp/l-coord", {
+            "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+            "params": {"name": "work_list", "arguments": {}}})
+        text = board["result"]["content"][0]["text"]
+        self.assertIn("fleet ledger", text)
+        self.assertIn("done", text)
+        full = http("POST", "/mcp/l-coord", {
+            "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+            "params": {"name": "work_get", "arguments": {"task": t["id"]}}})
+        self.assertIn("branch feat/work-ledger", full["result"]["content"][0]["text"])
+        ev = http("POST", "/mcp/l-coord", {
+            "jsonrpc": "2.0", "id": 23, "method": "tools/call",
+            "params": {"name": "work_events", "arguments": {"since": 0}}})
+        self.assertIn("task.done", ev["result"]["content"][0]["text"])
 
     def test_listener_registration(self):
         http("POST", "/v1/listen", {"as": "t6-opencode", "session": "ses_test", "cli": "opencode",

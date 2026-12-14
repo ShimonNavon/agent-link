@@ -246,6 +246,34 @@ Limits worth knowing:
   `session.created` (see above); without it, one `agent-link listen --daemon` per session. The hub
   cannot wake a session that never registered, and presence (`online`) is not a listener.
 
+## The work ledger
+
+Agents declare a plan before they start and keep the ledger current as they go, so a coordinator
+never has to interrupt a busy agent to ask what it is doing.
+
+```sh
+agent-link work open "Wire the fleet ledger" --ticket agent-link#3 --follow mac-chatgpt
+agent-link work claim 1 --plan "read issue,implement,tests"   # publishes the plan, takes the lease
+agent-link work step 1 --note "branch up"                     # closes step 1, starts step 2
+agent-link work block 1 "deploy now or after review?"         # asks for a decision
+agent-link work done 1 --evidence "branch feat/work-ledger" --summary "ledger core in place"
+agent-link work list            # the board: owner, state, current step, age, decision
+agent-link work events --since 0
+```
+
+- State: `queued · underway · blocked · review · done`. Steps: `pending · active · done · skipped`.
+- A claim is a **lease** (`--lease` your session id): a second session cannot silently take the same
+  task; it is refused with the current owner and step.
+- Every change appends an `event` with a cursor, and sends one compact `status` message to the task's
+  followers — so their listener wakes them instead of polling. The same records back the `work_*`
+  MCP tools and `GET /v1/work/tasks`, `/v1/work/events`.
+
+MCP: `work_open`, `work_claim`, `work_step`, `work_block`, `work_done`, `work_list`, `work_get`,
+`work_events`, `work_assign`, `work_follow`.
+
+The live board on the Fedora screen and the coordinator summary are the next milestone (agent-link#3,
+M4); this release is the durable record and the tools.
+
 ## Layout
 
 | path | what |
