@@ -38,7 +38,9 @@ ALLOWED_HOSTS.add(urllib.parse.urlsplit(PUBLIC_URL).hostname or "localhost")
 VERSION = "1.0.0"
 PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 PRESENCE_SECONDS = float(os.environ.get("PRESENCE_SECONDS", "300"))
+LISTEN_SECONDS = float(os.environ.get("LISTEN_SECONDS", "90"))
 KINDS = {"note", "task", "question", "answer", "handoff", "result", "status"}
+LISTEN_STATES = {"idle", "working", "error", "stopped"}
 
 INSTRUCTIONS = (
     "agent-link is the message bus between Simon's Mac, the Fedora laptop (host 'home') and the "
@@ -73,6 +75,25 @@ CREATE TABLE IF NOT EXISTS cursors (
   participant TEXT PRIMARY KEY,
   last_id INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS deliveries (
+  message_id INTEGER NOT NULL,
+  agent TEXT NOT NULL,
+  ts REAL NOT NULL,
+  via TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (message_id, agent)
+);
+CREATE INDEX IF NOT EXISTS deliveries_ts ON deliveries(ts);
+CREATE TABLE IF NOT EXISTS listeners (
+  id TEXT PRIMARY KEY,
+  session TEXT NOT NULL DEFAULT '',
+  cli TEXT NOT NULL DEFAULT '',
+  cwd TEXT NOT NULL DEFAULT '',
+  pid INTEGER,
+  state TEXT NOT NULL DEFAULT 'idle',
+  detail TEXT NOT NULL DEFAULT '',
+  since REAL NOT NULL,
+  last_seen REAL NOT NULL
+);
 """
 
 
@@ -93,7 +114,7 @@ class Store:
 
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.db = sqlite3.connect(str(path), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         with self.lock:
@@ -134,6 +155,8 @@ class Store:
             rows = self.db.execute("SELECT * FROM participants ORDER BY kind, id").fetchall()
             cursors = {r["participant"]: r["last_id"] for r in
                        self.db.execute("SELECT * FROM cursors").fetchall()}
+            listens = {r["id"]: self._listener(r) for r in
+                       self.db.execute("SELECT * FROM listeners").fetchall()}
         ts = now()
         out = []
         for r in rows:
@@ -143,6 +166,9 @@ class Store:
             d["last_seen"] = iso(d["last_seen"])
             d["unread"] = max(0, self._unread_after(d["id"], cursors.get(d["id"], 0), 1000))
             d["cursor"] = cursors.get(d["id"], 0)
+            listener = listens.get(d["id"])
+            d["listening"] = bool(listener and listener["listening"])
+            d["listener"] = listener
             out.append(d)
         return out
 
@@ -180,7 +206,7 @@ class Store:
             self.db.commit()
             mid = cur.lastrowid
             row = self.db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
-        return self._message(row)
+        return self.annotate([self._message(row)])[0]
 
     def inbox(self, ident: str, unread_only: bool, limit: int, since_id: int,
               with_id: str | None) -> list[dict]:
@@ -201,7 +227,7 @@ class Store:
             if with_id and with_id not in ("*", r["sender"]) and with_id not in recips:
                 continue
             out.append(self._message(r))
-        return out[-limit:]
+        return self.annotate(out[-limit:])
 
     def cursor(self, ident: str) -> int:
         with self.lock:
@@ -223,6 +249,154 @@ class Store:
             self.db.commit()
         return target
 
+    # ---------- pickup tracking
+
+    def deliver(self, ident: str, ids, via: str = "") -> list[int]:
+        """Record that these messages were handed to a running session. Idempotent:
+        the first delivery keeps its timestamp, later ones only refresh nothing."""
+        ident = (ident or "").strip()
+        if not ident:
+            raise ValueError("an identity is required")
+        wanted = []
+        for raw in ids or []:
+            try:
+                mid = int(raw)
+            except (TypeError, ValueError):
+                raise ValueError(f"bad message id {raw!r}") from None
+            wanted.append(mid)
+        if not wanted:
+            raise ValueError("ids must name at least one message")
+        placed = []
+        with self.lock:
+            for mid in wanted:
+                row = self.db.execute("SELECT id,sender,recipients FROM messages WHERE id=?",
+                                      (mid,)).fetchone()
+                if row is None:
+                    continue
+                recips = json.loads(row["recipients"])
+                if row["sender"] == ident or ("*" not in recips and ident not in recips):
+                    continue
+                self.db.execute(
+                    "INSERT OR IGNORE INTO deliveries(message_id,agent,ts,via) VALUES(?,?,?,?)",
+                    (mid, ident, now(), via or ""),
+                )
+                placed.append(mid)
+            self.db.commit()
+        return placed
+
+    def deliveries_of(self, ids) -> dict[int, dict]:
+        """The first receipt row wins as a whole: its agent, time and route belong together."""
+        ids = [int(i) for i in ids if i is not None]
+        if not ids:
+            return {}
+        marks = ",".join("?" for _ in ids)
+        with self.lock:
+            rows = self.db.execute(
+                f"SELECT message_id, agent, ts, via FROM deliveries"
+                f" WHERE message_id IN ({marks}) ORDER BY message_id, ts, rowid", ids,
+            ).fetchall()
+        first: dict[int, dict] = {}
+        for r in rows:
+            first.setdefault(r["message_id"], {"at": iso(r["ts"]), "agent": r["agent"],
+                                               "via": r["via"]})
+        return first
+
+    def replies_to(self, originals: list[dict]) -> dict[int, dict]:
+        """An answer is a later, non-empty message from an intended recipient of the original,
+        addressed back to its sender. A self-reference, an empty note or a reply from someone the
+        message was never sent to does not count."""
+        by_id = {m["id"]: m for m in originals if m.get("from")}
+        ids = list(by_id)
+        if not ids:
+            return {}
+        marks = ",".join("?" for _ in ids)
+        with self.lock:
+            rows = self.db.execute(
+                f"SELECT * FROM messages WHERE reply_to IN ({marks}) ORDER BY id", ids,
+            ).fetchall()
+        found: dict[int, dict] = {}
+        for r in rows:
+            orig = by_id[r["reply_to"]]
+            if r["sender"] == orig["from"]:
+                continue
+            recips = json.loads(r["recipients"])
+            orig_recips = orig["recipients"]
+            if r["sender"] not in orig_recips and "*" not in orig_recips:
+                continue
+            if orig["from"] not in recips and "*" not in recips:
+                continue
+            if not (r["body"] or "").strip():
+                continue
+            found.setdefault(r["reply_to"], {"id": r["id"], "at": iso(r["ts"]),
+                                             "from": r["sender"]})
+        return found
+
+    def annotate(self, msgs: list[dict]) -> list[dict]:
+        """queued → picked_up → answered, so a sender can see how far a handoff got."""
+        marks = self.deliveries_of([m["id"] for m in msgs])
+        answers = self.replies_to(msgs)
+        for m in msgs:
+            mark = marks.get(m["id"])
+            answer = answers.get(m["id"])
+            m["picked_up_at"] = mark["at"] if mark else None
+            m["picked_up_by"] = mark["agent"] if mark else None
+            m["picked_up_via"] = mark["via"] if mark else None
+            m["answered_at"] = answer["at"] if answer else None
+            m["answered_by"] = answer["from"] if answer else None
+            m["state"] = "answered" if answer else ("picked_up" if mark else "queued")
+        return msgs
+
+    def sent(self, sender: str, limit: int = 20) -> list[dict]:
+        with self.lock:
+            rows = self.db.execute("SELECT * FROM messages WHERE sender=? ORDER BY id DESC"
+                                   " LIMIT ?", (sender, limit)).fetchall()
+        return self.annotate([self._message(r) for r in rows])
+
+    # ---------- listeners
+
+    def listener(self, ident: str, session: str = "", cli: str = "", cwd: str = "",
+                 pid: int | None = None, state: str = "", detail: str = "") -> dict:
+        ident = (ident or "").strip()
+        if not ident:
+            raise ValueError("an identity is required")
+        state = (state or "").lower()
+        if state and state not in LISTEN_STATES:
+            raise ValueError(f"state must be one of {sorted(LISTEN_STATES)}")
+        with self.lock:
+            te = now()
+            row = self.db.execute("SELECT * FROM listeners WHERE id=?", (ident,)).fetchone()
+            if row is None:
+                self.db.execute(
+                    "INSERT INTO listeners(id,session,cli,cwd,pid,state,detail,since,last_seen)"
+                    " VALUES(?,?,?,?,?,?,?,?,?)",
+                    (ident, session, cli, cwd, pid, state or "idle", detail, te, te),
+                )
+            else:
+                self.db.execute(
+                    "UPDATE listeners SET session=?,cli=?,cwd=?,pid=?,state=?,detail=?,last_seen=?"
+                    " WHERE id=?",
+                    (session or row["session"], cli or row["cli"], cwd or row["cwd"],
+                     pid if pid is not None else row["pid"], state or row["state"],
+                     detail or row["detail"], te, ident),
+                )
+            self.db.commit()
+            row = self.db.execute("SELECT * FROM listeners WHERE id=?", (ident,)).fetchone()
+        self.touch(ident)
+        return self._listener(row)
+
+    def _listener(self, row: sqlite3.Row) -> dict:
+        d = dict(row)
+        ts = now()
+        d["age_seconds"] = round(ts - d["last_seen"], 1)
+        d["listening"] = d["state"] in ("idle", "working") and d["age_seconds"] < LISTEN_SECONDS
+        d["since"], d["last_seen"] = iso(d["since"]), iso(d["last_seen"])
+        return d
+
+    def listeners(self) -> list[dict]:
+        with self.lock:
+            rows = self.db.execute("SELECT * FROM listeners ORDER BY id").fetchall()
+        return [self._listener(r) for r in rows]
+
     def _max_id(self) -> int:
         return self.db.execute("SELECT COALESCE(MAX(id),0) FROM messages").fetchone()[0]
 
@@ -234,14 +408,16 @@ class Store:
         with self.lock:
             rows = self.db.execute("SELECT * FROM messages ORDER BY id DESC LIMIT ?",
                                    (limit,)).fetchall()
-        return [self._message(r) for r in reversed(rows)]
+        return self.annotate([self._message(r) for r in reversed(rows)])
 
     def status(self) -> dict:
         with self.lock:
             agents = self.db.execute("SELECT COUNT(*) FROM participants").fetchone()[0]
             messages = self.db.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        listening = [l["id"] for l in self.listeners() if l["listening"]]
         return {"ok": True, "service": "agent-link", "version": VERSION,
                 "up_since": iso(self.started), "agents": agents, "messages": messages,
+                "listeners": len(listening), "listening": listening,
                 "max_id": self.max_id()}
 
     def _message(self, row: sqlite3.Row) -> dict:
@@ -329,6 +505,39 @@ TOOLS = [
         "name": "link_status",
         "description": "Hub health, counts and your cursor.",
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "link_sent",
+        "description": "Messages you sent, newest first, with pickup state: queued (nobody picked it "
+                       "up), picked_up (a listener handed it to a session) or answered (a reply "
+                       "carries reply_to = its id). Use it to see whether a handoff landed.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "default": 10},
+                "as": {"type": "string", "description": "Override your identity"},
+            },
+        },
+    },
+    {
+        "name": "link_listen",
+        "description": "Register this session as the live listener for your identity, so a message "
+                       "can wake it without a keyboard: pass the session id (OpenCode exports "
+                       "OPENCODE_SESSION_ID) and state idle/working/error/stopped. Heartbeat it "
+                       "every few seconds while the listener runs. An online identity that never "
+                       "heartbeats is not listening.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session": {"type": "string", "description": "Session id to resume on wake"},
+                "cli": {"type": "string", "description": "opencode, codex, claude…"},
+                "cwd": {"type": "string", "description": "Working directory for the wake"},
+                "state": {"type": "string", "enum": ["idle", "working", "error", "stopped"]},
+                "detail": {"type": "string", "description": "One line for the operator"},
+                "pid": {"type": "integer", "description": "Listener process id"},
+                "as": {"type": "string", "description": "Override your identity"},
+            },
+        },
     },
 ]
 
@@ -439,6 +648,16 @@ class Handler(BaseHTTPRequestHandler):
                 if not ident:
                     return self._error(400, "as=<agent-id> is required")
                 return self._events(ident, int(q.get("since_id", ["0"])[0]))
+            if path == "/v1/sent":
+                ident = (q.get("as", [""])[0] or self.headers.get("X-Agent-Id", "")).strip()
+                if not ident:
+                    return self._error(400, "as=<agent-id> is required")
+                STORE.touch(ident)
+                limit = min(max(int(q.get("limit", ["20"])[0]), 1), 200)
+                return self._json(200, {"ok": True, "as": ident,
+                                        "messages": STORE.sent(ident, limit)})
+            if path == "/v1/listeners":
+                return self._json(200, {"ok": True, "listeners": STORE.listeners()})
             if path == "/v1/status":
                 return self._json(200, STORE.status())
             return self._error(404, "not found")
@@ -474,6 +693,27 @@ class Handler(BaseHTTPRequestHandler):
                 row["first_seen"], row["last_seen"] = iso(row["first_seen"]), iso(row["last_seen"])
                 row["online"] = True
                 return self._json(200, {"ok": True, "agent": row})
+            if path == "/v1/deliver":
+                ident = str(body.get("as") or body.get("from") or self._identity()).strip()
+                if not ident:
+                    return self._error(400, "as=<agent-id> is required")
+                ids = body.get("ids")
+                if ids is None and body.get("id") is not None:
+                    ids = [body["id"]]
+                placed = STORE.deliver(ident, ids, str(body.get("via") or "listener"))
+                states = {str(mid): "picked_up" for mid in placed}
+                return self._json(200, {"ok": True, "as": ident, "delivered": placed,
+                                        "states": states})
+            if path == "/v1/listen":
+                ident = str(body.get("as") or body.get("from") or self._identity()).strip()
+                if not ident:
+                    return self._error(400, "as=<agent-id> is required")
+                row = STORE.listener(ident, str(body.get("session") or ""),
+                                     str(body.get("cli") or ""), str(body.get("cwd") or ""),
+                                     (int(body["pid"]) if body.get("pid") else None),
+                                     str(body.get("state") or ""),
+                                     str(body.get("detail") or ""))
+                return self._json(200, {"ok": True, "listener": row})
             if path == "/mcp" or path.startswith("/mcp/"):
                 return self._mcp(body)
             return self._error(404, "not found")
@@ -583,6 +823,8 @@ class Handler(BaseHTTPRequestHandler):
             lines = []
             for a in agents:
                 mark = "online" if a["online"] else f"last seen {a['last_seen']}"
+                if a["listening"]:
+                    mark = f"listening ({a['listener']['state']})"
                 lines.append(f"{a['id']:<18} {a['kind']:<6} {a['machine']:<9} {mark:<26} "
                              f"unread={a['unread']}  {a['name']}")
             return "\n".join(lines), False
@@ -618,6 +860,24 @@ class Handler(BaseHTTPRequestHandler):
             st["as"] = who or "(unbound)"
             st["cursor"] = STORE.cursor(who) if who else 0
             return json.dumps(st, indent=2), False
+        if name == "link_sent":
+            if not who:
+                raise ValueError("identity required; open /mcp/<your-id> or pass as")
+            msgs = STORE.sent(who, min(int(args.get("limit", 10)), 200))
+            if not msgs:
+                return "You have sent nothing yet.", False
+            lines = [f"[{m['id']}] {m['ts']} → {','.join(m['recipients'])} "
+                     f"({m['kind']}, {m['state']})" for m in msgs]
+            return "\n".join(lines), False
+        if name == "link_listen":
+            if not who:
+                raise ValueError("identity required; open /mcp/<your-id> or pass as")
+            row = STORE.listener(who, str(args.get("session") or ""), str(args.get("cli") or ""),
+                                 str(args.get("cwd") or ""),
+                                 int(args["pid"]) if args.get("pid") else None,
+                                 str(args.get("state") or ""), str(args.get("detail") or ""))
+            return (f"{row['id']} listening: state={row['state']} cli={row['cli'] or '-'} "
+                    f"session={row['session'] or '-'} age={row['age_seconds']}s"), False
         raise ValueError(f"unknown tool {name}")
 
     # ---------- static
