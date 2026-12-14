@@ -439,14 +439,6 @@ class Store:
 
     # ---------- work ledger
 
-    def _event(self, kind: str, task: int | None, actor: str, detail: dict) -> int:
-        with self.lock:
-            cur = self.db.execute(
-                "INSERT INTO events(ts,kind,task,actor,detail) VALUES(?,?,?,?,?)",
-                (now(), kind, task, actor or "", json.dumps(detail, ensure_ascii=False)))
-            self.db.commit()
-            return cur.lastrowid
-
     def events_since(self, seq: int, limit: int = 100) -> list[dict]:
         with self.lock:
             rows = self.db.execute("SELECT * FROM events WHERE seq>? ORDER BY seq LIMIT ?",
@@ -534,22 +526,62 @@ class Store:
         self._event("task.opened", row["id"], requester, {"title": title})
         return self._task(row)
 
-    def _claim_conflict(self, row: sqlite3.Row, owner: str, lease: str) -> str:
+    def _event_sql(self, kind: str, task: int | None, actor: str, detail: dict) -> int:
+        """Insert an event without committing: it belongs to the caller's transaction."""
+        cur = self.db.execute(
+            "INSERT INTO events(ts,kind,task,actor,detail) VALUES(?,?,?,?,?)",
+            (now(), kind, task, actor or "", json.dumps(detail, ensure_ascii=False)))
+        return cur.lastrowid
+
+    def _event(self, kind: str, task: int | None, actor: str, detail: dict) -> int:
+        with self.lock:
+            seq = self._event_sql(kind, task, actor, detail)
+            self.db.commit()
+        return seq
+
+    def _lease_problem(self, row: sqlite3.Row, lease: str, action: str, actor: str) -> str:
+        """A lease is the owning session id. It is checked on every worker mutation together with
+        the owner, so the same agent identity in a second session is not the owner, another
+        identity in the right session is not either, and a forgotten lease is refused."""
+        lease = (lease or "").strip()
+        if not lease:
+            return (f"{action} requires the session lease it was claimed with: pass"
+                    f" lease=<session id> (agent-link: --lease or AGENT_LINK_SESSION)")
+        if not row["lease"]:
+            return (f"task {row['id']} has no lease; it must be claimed by a session before"
+                    f" {action}")
+        if lease != row["lease"] or actor != row["owner"]:
+            return (f"task {row['id']} is leased to session {row['lease']}"
+                    f" ({row['owner']}); {actor or 'nobody'}/session {lease} cannot {action}")
+        return ""
+
+    def _claim_problem(self, row: sqlite3.Row, lease: str) -> str:
         if row["state"] in ("done", "cancelled"):
             return f"task {row['id']} is already {row['state']}"
-        if row["lease"] and lease and row["lease"] != lease and row["owner"] != owner:
-            return (f"task {row['id']} is claimed by {row['owner']} (session {row['lease']});"
-                    f" a second session cannot take it")
+        lease = (lease or "").strip()
+        if not lease:
+            return ("a claim needs a verified session lease: pass lease=<session id>"
+                    " (agent-link: --lease or AGENT_LINK_SESSION)")
+        if row["lease"] and row["lease"] != lease:
+            return (f"task {row['id']} is leased to session {row['lease']}"
+                    f" ({row['owner']}); session {lease} cannot claim it")
         return ""
 
     def task_claim(self, task_id, owner: str, lease: str = "", plan=None,
                    note: str = "") -> dict:
         if not owner:
             raise ValueError("a claim needs an owner")
+        lease = (lease or "").strip()
+        if not lease:
+            raise ValueError("a claim needs a verified session lease: pass lease=<session id>"
+                             " (agent-link: --lease or AGENT_LINK_SESSION)")
         row = self._task_row(task_id)
-        problem = self._claim_conflict(row, owner, lease)
-        if problem:
-            raise ValueError(problem)
+        if row["lease"] and row["lease"] == lease:
+            pass  # the same session reclaiming its own task: idempotent
+        else:
+            problem = self._claim_problem(row, lease)
+            if problem:
+                raise ValueError(problem)
         steps = [s for s in (plan or []) if str(s).strip()]
         with self.lock:
             te = now()
@@ -572,20 +604,22 @@ class Store:
                     self.db.execute("UPDATE task_steps SET state='active',updated=? WHERE id=?",
                                     (te, first["id"]))
             self.db.execute("UPDATE tasks SET owner=?,lease=?,state='underway',updated=?"
-                            " WHERE id=?", (owner, lease or "", te, row["id"]))
-            self.db.commit()
+                            " WHERE id=?", (owner, lease, te, row["id"]))
+            self._event_sql("task.claimed", row["id"], owner,
+                            {"owner": owner, "lease": lease, "plan": len(steps)})
+            self.db.commit()  # state and event land together or not at all
             row = self._task_row(row["id"])
         task = self._task(row)
         step = task.get("step_label") or "no plan yet"
-        self._event("task.claimed", row["id"], owner,
-                    {"owner": owner, "lease": lease, "plan": len(task["steps"]),
-                     "step": task["current_step"]})
         self._notify_task(row, owner, f"claimed by {owner} · {task['state']} · {step}")
         return task
 
     def task_step(self, task_id, actor: str, n=None, note: str = "",
-                  state: str = "") -> dict:
+                  state: str = "", lease: str = "") -> dict:
         row = self._task_row(task_id)
+        problem = self._lease_problem(row, lease, "update the step", actor)
+        if problem:
+            raise ValueError(problem)
         task = self._task(row)
         if n is None:
             cur = task["current_step"]
@@ -593,7 +627,7 @@ class Store:
                         and (cur is None or s["n"] > cur)), None)
             if nxt is None:
                 if cur:
-                    return self.task_step(task_id, actor, cur, note, "done")
+                    return self.task_step(task_id, actor, cur, note, "done", lease)
                 raise ValueError(f"task {row['id']} has no steps left to move to")
             n = nxt
         try:
@@ -615,32 +649,42 @@ class Store:
                             (state, note or at["note"], te, row["id"], n))
             self.db.execute("UPDATE tasks SET state='underway',updated=? WHERE id=?",
                             (te, row["id"]))
+            done = self.db.execute("SELECT COUNT(*) FROM task_steps WHERE task=? AND state='done'",
+                                   (row["id"],)).fetchone()[0]
+            total = self.db.execute("SELECT COUNT(*) FROM task_steps WHERE task=?",
+                                    (row["id"],)).fetchone()[0]
+            self._event_sql(f"step.{state}", row["id"], actor,
+                            {"step": n, "title": at["title"], "done": done, "total": total,
+                             "lease": lease})
             self.db.commit()
             row = self._task_row(row["id"])
-        done = sum(1 for s in self._task(row)["steps"] if s["state"] == "done")
-        total = len(self._task(row)["steps"])
-        label = next(s["title"] for s in self._task(row)["steps"] if s["n"] == n)
-        self._event(f"step.{state}", row["id"], actor,
-                    {"step": n, "title": label, "done": done, "total": total})
-        self._notify_task(row, actor, f"step {n}/{total} {state}: {label or 'step ' + str(n)}"
+        self._notify_task(row, actor, f"step {n}/{total} {state}: {at['title'] or 'step ' + str(n)}"
                                       + (f" — {note}" if note else ""))
         return self._task(row)
 
-    def task_block(self, task_id, actor: str, reason: str) -> dict:
+    def task_block(self, task_id, actor: str, reason: str, lease: str = "") -> dict:
         if not (reason or "").strip():
             raise ValueError("a block needs a reason (what decision is needed)")
         row = self._task_row(task_id)
+        problem = self._lease_problem(row, lease, "block the task", actor)
+        if problem:
+            raise ValueError(problem)
         with self.lock:
             self.db.execute("UPDATE tasks SET state='blocked',decision=?,updated=? WHERE id=?",
                             (reason.strip(), now(), row["id"]))
+            self._event_sql("task.blocked", row["id"], actor,
+                            {"reason": reason.strip(), "lease": lease})
             self.db.commit()
             row = self._task_row(row["id"])
-        self._event("task.blocked", row["id"], actor, {"reason": reason.strip()})
         self._notify_task(row, actor, f"BLOCKED — {reason.strip()}")
         return self._task(row)
 
-    def task_done(self, task_id, actor: str, evidence=None, summary: str = "") -> dict:
+    def task_done(self, task_id, actor: str, evidence=None, summary: str = "",
+                  lease: str = "") -> dict:
         row = self._task_row(task_id)
+        problem = self._lease_problem(row, lease, "finish the task", actor)
+        if problem:
+            raise ValueError(problem)
         with self.lock:
             mark = json.loads(row["evidence"] or "[]")
             for e in (evidence or []):
@@ -649,26 +693,36 @@ class Store:
             te = now()
             self.db.execute("UPDATE tasks SET state='done',evidence=?,decision='',updated=?"
                             " WHERE id=?", (json.dumps(mark), te, row["id"]))
-            self.db.execute("UPDATE task_steps SET state='done',updated=? WHERE task=? AND state='active'",
-                            (te, row["id"]))
+            self.db.execute("UPDATE task_steps SET state='done',updated=?"
+                            " WHERE task=? AND state='active'", (te, row["id"]))
+            self._event_sql("task.done", row["id"], actor,
+                            {"evidence": mark, "summary": summary, "lease": lease})
             self.db.commit()
             row = self._task_row(row["id"])
-        self._event("task.done", row["id"], actor, {"evidence": mark, "summary": summary})
         self._notify_task(row, actor, "DONE" + (f" — {summary}" if summary else "")
                                   + (f" · {len(mark)} evidence" if mark else ""))
         return self._task(row)
 
     def task_assign(self, task_id, actor: str, owner: str) -> dict:
+        """Explicit, authorized reassignment: the requester, a follower, or the current owner.
+        It releases the lease, so only a fresh claim by the new owner can continue the work."""
         if not owner:
             raise ValueError("assign needs an owner")
         row = self._task_row(task_id)
+        allowed = {row["requester"], *json.loads(row["watchers"] or "[]"), row["owner"]} - {""}
+        if actor not in allowed:
+            raise ValueError(f"task {row['id']} can only be reassigned by its requester, a follower"
+                            f" or its current owner ({', '.join(sorted(allowed)) or 'none'})")
+        previous = {"owner": row["owner"], "lease": row["lease"]}
         with self.lock:
             self.db.execute("UPDATE tasks SET owner=?,lease='',state=CASE"
                             " WHEN state IN ('done','cancelled') THEN state ELSE 'queued' END,"
                             " updated=? WHERE id=?", (owner, now(), row["id"]))
+            self._event_sql("task.assigned", row["id"], actor,
+                            {"owner": owner, "from": previous["owner"],
+                             "released_lease": previous["lease"]})
             self.db.commit()
             row = self._task_row(row["id"])
-        self._event("task.assigned", row["id"], actor, {"owner": owner})
         self._notify_task(row, actor, f"assigned to {owner} (queued)")
         return self._task(row)
 
@@ -893,10 +947,10 @@ TOOLS = [
                 "plan": {"type": "array", "items": {"type": "string"},
                          "description": "Your steps, in order, e.g. ['branch','implement','tests']"},
                 "note": {"type": "string", "description": "One line on what you are doing"},
-                "lease": {"type": "string", "description": "Your session id"},
+                "lease": {"type": "string", "description": "Your session id — required, verified"},
                 "as": {"type": "string", "description": "Override your identity"},
             },
-            "required": ["task"],
+            "required": ["task", "lease"],
         },
     },
     {
@@ -910,9 +964,10 @@ TOOLS = [
                 "n": {"type": "integer", "description": "Step number (default: the active one)"},
                 "note": {"type": "string", "description": "One line: what just happened / is next"},
                 "state": {"type": "string", "enum": ["active", "done", "skipped"]},
+                "lease": {"type": "string", "description": "The session lease you claimed with"},
                 "as": {"type": "string", "description": "Override your identity"},
             },
-            "required": ["task"],
+            "required": ["task", "lease"],
         },
     },
     {
@@ -924,9 +979,10 @@ TOOLS = [
             "properties": {
                 "task": {"type": "integer"},
                 "reason": {"type": "string", "description": "What is needed, in one line"},
+                "lease": {"type": "string", "description": "The session lease you claimed with"},
                 "as": {"type": "string", "description": "Override your identity"},
             },
-            "required": ["task", "reason"],
+            "required": ["task", "reason", "lease"],
         },
     },
     {
@@ -939,9 +995,10 @@ TOOLS = [
                 "task": {"type": "integer"},
                 "evidence": {"type": "array", "items": {"type": "string"}},
                 "summary": {"type": "string"},
+                "lease": {"type": "string", "description": "The session lease you claimed with"},
                 "as": {"type": "string", "description": "Override your identity"},
             },
-            "required": ["task"],
+            "required": ["task", "lease"],
         },
     },
     {
@@ -1207,12 +1264,14 @@ class Handler(BaseHTTPRequestHandler):
                                             body.get("plan"), str(body.get("note") or ""))
                 elif action == "step":
                     task = STORE.task_step(task_id, ident, body.get("n"), body.get("note", ""),
-                                           body.get("state", ""))
+                                           body.get("state", ""), str(body.get("lease") or ""))
                 elif action == "block":
-                    task = STORE.task_block(task_id, ident, body.get("reason", ""))
+                    task = STORE.task_block(task_id, ident, body.get("reason", ""),
+                                            str(body.get("lease") or ""))
                 elif action == "done":
                     task = STORE.task_done(task_id, ident, body.get("evidence"),
-                                           body.get("summary", ""))
+                                           body.get("summary", ""),
+                                           str(body.get("lease") or ""))
                 elif action == "assign":
                     task = STORE.task_assign(task_id, ident, body.get("owner", ""))
                 elif action == "watch":
@@ -1401,18 +1460,20 @@ class Handler(BaseHTTPRequestHandler):
             if not who:
                 raise ValueError("identity required; open /mcp/<your-id> or pass as")
             t = STORE.task_step(args.get("task"), who, args.get("n"),
-                                str(args.get("note") or ""), str(args.get("state") or ""))
+                                str(args.get("note") or ""), str(args.get("state") or ""),
+                                str(args.get("lease") or ""))
             return task_text(t), False
         if name == "work_block":
             if not who:
                 raise ValueError("identity required; open /mcp/<your-id> or pass as")
-            t = STORE.task_block(args.get("task"), who, str(args.get("reason") or ""))
+            t = STORE.task_block(args.get("task"), who, str(args.get("reason") or ""),
+                                 str(args.get("lease") or ""))
             return task_text(t), False
         if name == "work_done":
             if not who:
                 raise ValueError("identity required; open /mcp/<your-id> or pass as")
             t = STORE.task_done(args.get("task"), who, args.get("evidence"),
-                                str(args.get("summary") or ""))
+                                str(args.get("summary") or ""), str(args.get("lease") or ""))
             return task_text(t), False
         if name == "work_list":
             tasks = STORE.tasks((args.get("state") or "").strip().lower() or None,

@@ -253,23 +253,35 @@ never has to interrupt a busy agent to ask what it is doing.
 
 ```sh
 agent-link work open "Wire the fleet ledger" --ticket agent-link#3 --follow mac-chatgpt
-agent-link work claim 1 --plan "read issue,implement,tests"   # publishes the plan, takes the lease
-agent-link work step 1 --note "branch up"                     # closes step 1, starts step 2
-agent-link work block 1 "deploy now or after review?"         # asks for a decision
-agent-link work done 1 --evidence "branch feat/work-ledger" --summary "ledger core in place"
+agent-link work claim 1 --plan "read issue,implement,tests" --lease ses_abc   # plan + lease
+agent-link work step 1 --note "branch up" --lease ses_abc                     # closes step 1
+agent-link work block 1 "deploy now or after review?" --lease ses_abc         # needs a decision
+agent-link work done 1 --evidence "branch feat/work-ledger" --lease ses_abc
 agent-link work list            # the board: owner, state, current step, age, decision
 agent-link work events --since 0
 ```
 
 - State: `queued · underway · blocked · review · done`. Steps: `pending · active · done · skipped`.
-- A claim is a **lease** (`--lease` your session id): a second session cannot silently take the same
-  task; it is refused with the current owner and step.
+- A claim is a **lease**: `--lease <session id>` (default `$AGENT_LINK_SESSION`, then
+  `$OPENCODE_SESSION_ID`). Claim and every worker update (`step`, `block`, `done`) must present that
+  exact lease, and the caller must be the owner. A second session is refused even when it uses the
+  same agent identity; an omitted or mismatched lease is refused. The lease is the owning session, so
+  a re-claim by the same session is idempotent.
+- **Reassignment is explicit and authorized**: only the requester, a follower or the current owner
+  may `work assign`; it releases the lease and returns the task to the queue, so the new owner must
+  claim it. Nothing changes ownership silently.
+- **State and event are one transaction**: a refused call writes neither.
 - Every change appends an `event` with a cursor, and sends one compact `status` message to the task's
   followers — so their listener wakes them instead of polling. The same records back the `work_*`
   MCP tools and `GET /v1/work/tasks`, `/v1/work/events`.
 
 MCP: `work_open`, `work_claim`, `work_step`, `work_block`, `work_done`, `work_list`, `work_get`,
 `work_events`, `work_assign`, `work_follow`.
+
+`tools/m1-lease-demo.sh` runs the whole story against a disposable local hub: one synthetic ticket,
+a busy worker's current step read from the ledger, the three ways a second session is refused, an
+ordered replay from a cursor, the same state and events after a hub restart, and the existing
+inbox/wake path still working.
 
 The live board on the Fedora screen and the coordinator summary are the next milestone (agent-link#3,
 M4); this release is the durable record and the tools.

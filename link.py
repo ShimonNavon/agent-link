@@ -653,6 +653,8 @@ def show_task(t: dict) -> None:
 def cmd_work(args) -> int:
     ident = identity(args)
     what, rest = args.what, args.rest
+    lease = (args.lease or os.environ.get("AGENT_LINK_SESSION")
+             or os.environ.get("OPENCODE_SESSION_ID") or "").strip()
 
     def post(path: str, payload: dict) -> dict:
         payload = {"as": ident, **payload}
@@ -674,19 +676,21 @@ def cmd_work(args) -> int:
         elif what == "claim":
             plan = [x.strip() for chunk in (args.plan or []) for x in chunk.split(",") if x.strip()]
             t = post(f"/v1/work/tasks/{task}/claim", {"plan": plan, "note": args.note or "",
-                                                      "lease": args.lease or ""})
+                                                      "lease": lease})
         elif what == "step":
             n = rest[1] if len(rest) > 1 else None
             t = post(f"/v1/work/tasks/{task}/step", {"n": n, "note": args.note or "",
-                                                     "state": args.state or ""})
+                                                     "state": args.state or "",
+                                                     "lease": lease})
         elif what == "block":
             reason = " ".join(rest[1:]).strip() or args.note
             if not reason:
                 raise SystemExit("agent-link work block: say what is needed")
-            t = post(f"/v1/work/tasks/{task}/block", {"reason": reason})
+            t = post(f"/v1/work/tasks/{task}/block", {"reason": reason, "lease": lease})
         elif what == "done":
             t = post(f"/v1/work/tasks/{task}/done", {"evidence": args.evidence or [],
-                                                     "summary": args.summary or ""})
+                                                     "summary": args.summary or "",
+                                                     "lease": lease})
         elif what == "assign":
             if len(rest) < 2:
                 raise SystemExit("agent-link work assign: give a task and an owner")
@@ -877,7 +881,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--summary", help="one-line summary when finishing")
     sp.add_argument("--add", action="append", metavar="ID", help="follower to add")
     sp.add_argument("--remove", action="append", metavar="ID", help="follower to remove")
-    sp.add_argument("--lease", help="your session id (claim)")
+    sp.add_argument("--lease", help="session id that owns the claim (default: $AGENT_LINK_SESSION,"
+                                    " then $OPENCODE_SESSION_ID); required for claim and for"
+                                    " step/block/done")
     sp.add_argument("--since", type=int, default=0, help="event cursor (events)")
     sp.add_argument("-n", "--limit", type=int, default=20)
     sp.add_argument("--json", action="store_true")
