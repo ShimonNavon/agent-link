@@ -606,6 +606,8 @@ def cmd_listen(args) -> int:
     return listen_loop(ident, session, cli, args.cwd or os.getcwd(), wake, args.poll,
                        args.timeout, log, args.once, args.dry_run, args.max_attempts,
                        args.cooldown)
+
+
 def cmd_mcp(args) -> int:
     """stdio MCP server: forward JSON-RPC lines to the hub at /mcp/<id>."""
     ident = identity(args)

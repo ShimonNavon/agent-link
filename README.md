@@ -167,6 +167,32 @@ That is the whole setup. The listener records `{id → session, cwd, pid}` in
 `~/.config/agent-link/listen-<id>.log`. Any OpenCode session, interactive or not, can be a listener;
 it must stay open (or at least be resumable) for the wake to work.
 
+### Start the listener with the session
+
+The manual command only covers the session you typed it in. To arm every root session OpenCode
+creates, load the bundled plugin in `integrations/opencode/` — it subscribes to `session.created`,
+and for each root session (child/subagent sessions are skipped) starts one detached listener:
+
+```jsonc title="~/.config/opencode/opencode.jsonc"
+{
+  "plugins": [
+    {
+      "package": "/Users/simon/Developer/agent-link/integrations/opencode",
+      "options": { "identity": "mac-opencode", "command": "/Users/simon/.local/bin/agent-link" }
+    }
+  ]
+}
+```
+
+`identity` is the Agent Link id the session answers as (also read from `AGENT_LINK_ID`); without it
+the plugin does nothing. `command` defaults to `agent-link` on PATH. The plugin only guards
+*creation*, so sessions that already exist before it loads need one manual `agent-link listen
+--daemon`, or an OpenCode restart. `agent-link listen --stop` ends a listener early; the CLI's
+one-listener-per-identity rule keeps two sessions of the same id from fighting over the mail.
+
+Verify the plugin without a live server: `bun test ./tests/test_plugin.ts` (mocked plugin runtime,
+fake `session.created` events, recording spawn).
+
 What happens on a message:
 
 1. The listener sees unread messages for its id and marks itself `working` on the hub.
@@ -208,15 +234,17 @@ Limits worth knowing:
   listener with `--stop` before driving that session by hand, then start it again when idle.
 - **Only OpenCode has a wake path.** The default template is `opencode run --session {session}
   {prompt}`; other CLIs need `--wake "…{session}…{prompt}"` with a resume command of their own.
-- **The listener is a process, not a service.** Reboot, logout or `kill` loses it; nothing restarts it
-  automatically. Start it after the session, and check `agent-link listeners` if a handoff looks dead.
+- **The listener is a process, not a service.** Reboot, logout or `kill` loses it. The plugin starts
+  one per new root session, but nothing resurrects it for a session that was already open; check
+  `agent-link listeners` if a handoff looks dead and start it by hand.
 - **Wakes are prompts, not keystrokes.** The woken session keeps its own rules and tools; the wake
   prompt tells it to stay inside the unread messages.
 - **The relay never acts on message content.** The wake prompt is fixed text naming message ids;
   subject, body and `meta` are never executed, templated or shell-interpolated. Submit an argv
   template (`--wake`), not a shell string, and the listener refuses one without `{prompt}`.
-- **Registration is still one command.** Nothing starts the listener when a session is created; that
-  needs an OpenCode plugin hooking `session.created`, which is the next step, not shipped here.
+- **Registration is automatic for new sessions.** The bundled OpenCode plugin starts the listener on
+  `session.created` (see above); without it, one `agent-link listen --daemon` per session. The hub
+  cannot wake a session that never registered, and presence (`online`) is not a listener.
 
 ## Layout
 
@@ -225,8 +253,10 @@ Limits worth knowing:
 | `hub.py` | the whole service: HTTP API, MCP, status page, `/install.sh`, `/link.py` |
 | `link.py` | the CLI and the stdio MCP bridge |
 | `install.sh` | installs the CLI and registers the machine |
+| `integrations/opencode/` | plugin that starts a listener for every new OpenCode session |
 | `deploy/` | ConfigMap, Deployment, PVC and NodePort 30110 |
 | `tests/test_link.py` | hub, MCP and CLI smoke tests against a real process |
+| `tests/test_plugin.ts` | the autostart plugin against a mocked runtime (`bun test ./tests/test_plugin.ts`) |
 
 ```sh
 make run     # hub on :18080 with a throwaway database
