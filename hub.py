@@ -172,18 +172,30 @@ class Store:
             out.append(d)
         return out
 
+    def _joined(self, ident: str) -> float:
+        """When the identity first registered; broadcasts before that were not for it."""
+        with self.lock:
+            row = self.db.execute("SELECT first_seen FROM participants WHERE id=?",
+                                  (ident,)).fetchone()
+        return row["first_seen"] if row else float("inf")
+
+    def _addressed(self, ident: str, sender: str, recips: list, ts: float,
+                   joined: float) -> bool:
+        if sender == ident:
+            return False
+        if ident in recips:
+            return True
+        return "*" in recips and ts >= joined
+
     def _unread_after(self, ident: str, cursor: int, limit: int) -> int:
+        joined = self._joined(ident)
         with self.lock:
             rows = self.db.execute(
-                "SELECT id,sender,recipients FROM messages WHERE id>? ORDER BY id DESC LIMIT ?",
+                "SELECT id,sender,recipients,ts FROM messages WHERE id>? ORDER BY id DESC LIMIT ?",
                 (cursor, limit),
             ).fetchall()
-        n = 0
-        for r in rows:
-            recips = json.loads(r["recipients"])
-            if r["sender"] != ident and ("*" in recips or ident in recips):
-                n += 1
-        return n
+        return sum(1 for r in rows if self._addressed(
+            ident, r["sender"], json.loads(r["recipients"]), r["ts"], joined))
 
     def send(self, sender: str, to, kind: str, subject: str, body: str,
              meta: dict | None = None, reply_to: int | None = None) -> dict:
@@ -213,6 +225,7 @@ class Store:
         cursor = self.cursor(ident)
         floor = cursor if unread_only else max(since_id, 0)
         scan = max(limit * 4, 100)
+        joined = self._joined(ident)
         out: list[dict] = []
         last = floor
         while len(out) < limit:
@@ -225,9 +238,7 @@ class Store:
             for r in rows:
                 last = r["id"]
                 recips = json.loads(r["recipients"])
-                if r["sender"] == ident:
-                    continue
-                if "*" not in recips and ident not in recips:
+                if not self._addressed(ident, r["sender"], recips, r["ts"], joined):
                     continue
                 if with_id and with_id not in ("*", r["sender"]) and with_id not in recips:
                     continue
