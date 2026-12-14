@@ -161,6 +161,10 @@ class HubTest(unittest.TestCase):
         self.assertEqual(m["picked_up_via"], "listener")
         self.assertIsNotNone(m["picked_up_at"])
 
+    def listen(self, who, session, state="idle"):
+        return http("POST", "/v1/listen", {"as": who, "session": session, "cli": "opencode",
+                                           "state": state})
+
     def test_work_ledger(self):
         t = http("POST", "/v1/work/tasks", {"as": "l-mac", "title": "fleet ledger",
                                             "outcome": "the board shows current steps",
@@ -177,6 +181,7 @@ class HubTest(unittest.TestCase):
             self.assertEqual(exc.code, 400)
             self.assertIn("lease", json.loads(exc.read())["error"])
             exc.close()
+        self.listen("l-agent", "ses_1")
         claimed = http("POST", f"/v1/work/tasks/{t['id']}/claim", {
             "as": "l-agent", "lease": "ses_1",
             "plan": ["read issue", "implement", "tests"]})["task"]
@@ -235,8 +240,17 @@ class HubTest(unittest.TestCase):
             "POST", f"/v1/work/tasks/{t['id']}/claim",
             {"as": who, "lease": lease, "plan": plan or ["one", "two"]})
         # the owning session may re-run its own claim
+        self.listen("w-one", "ses_a")
         claim("w-one", "ses_a")
         claim("w-one", "ses_a")
+        # a lease label with no live listener for that identity is not proof of anything
+        try:
+            claim("w-nobody", "ses_a")
+            self.fail("a claim was accepted from an identity with no registered listener")
+        except urllib.error.HTTPError as exc:
+            self.assertEqual(exc.code, 400)
+            self.assertIn("not verified", json.loads(exc.read())["error"])
+            exc.close()
         # the same agent identity in another session cannot take the lease
         for who, lease in (("w-one", "ses_b"), ("w-two", "ses_b"), ("w-one", "")):
             try:
@@ -259,15 +273,16 @@ class HubTest(unittest.TestCase):
                     exc.close()
         self.assertEqual(len(http("GET", "/v1/work/events?since=0")["events"]), before,
                          "a refused mutation must not append an event")
-        # reassignment is explicit and authorized: a stranger cannot move the task
-        try:
-            http("POST", f"/v1/work/tasks/{t['id']}/assign",
-                 {"as": "w-nine", "owner": "w-nine"})
-            self.fail("a stranger reassigned the task")
-        except urllib.error.HTTPError as exc:
-            self.assertEqual(exc.code, 400)
-            self.assertIn("requester", json.loads(exc.read())["error"])
-            exc.close()
+        # reassignment is explicit and authorized: neither a stranger nor a follower may move it
+        for who in ("w-nine", "r-coord"):
+            try:
+                http("POST", f"/v1/work/tasks/{t['id']}/assign",
+                     {"as": who, "owner": who})
+                self.fail(f"{who} reassigned the task without authority")
+            except urllib.error.HTTPError as exc:
+                self.assertEqual(exc.code, 400)
+                self.assertIn("requester", json.loads(exc.read())["error"])
+                exc.close()
         # the requester may reassign; it releases the lease and returns the task to the queue
         moved = http("POST", f"/v1/work/tasks/{t['id']}/assign",
                      {"as": "r-simon", "owner": "w-two"})["task"]
@@ -282,6 +297,7 @@ class HubTest(unittest.TestCase):
             self.assertEqual(exc.code, 400)
             exc.close()
         # and only a fresh claim by the new owner continues it
+        self.listen("w-two", "ses_c")
         reclaim = claim("w-two", "ses_c", ["one", "two"])
         self.assertEqual(reclaim["task"]["lease"], "ses_c")
         self.assertEqual(reclaim["task"]["current_step"], 1)

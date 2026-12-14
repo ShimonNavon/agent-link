@@ -262,14 +262,17 @@ agent-link work events --since 0
 ```
 
 - State: `queued · underway · blocked · review · done`. Steps: `pending · active · done · skipped`.
-- A claim is a **lease**: `--lease <session id>` (default `$AGENT_LINK_SESSION`, then
-  `$OPENCODE_SESSION_ID`). Claim and every worker update (`step`, `block`, `done`) must present that
-  exact lease, and the caller must be the owner. A second session is refused even when it uses the
-  same agent identity; an omitted or mismatched lease is refused. The lease is the owning session, so
-  a re-claim by the same session is idempotent.
-- **Reassignment is explicit and authorized**: only the requester, a follower or the current owner
-  may `work assign`; it releases the lease and returns the task to the queue, so the new owner must
-  claim it. Nothing changes ownership silently.
+- A claim is a **verified lease**: `--lease <session id>` (default `$AGENT_LINK_SESSION`, then
+  `$OPENCODE_SESSION_ID`). The id must belong to a listener the hub knows is live for that identity
+  (`POST /v1/listen` heartbeat); a caller-supplied label alone is not proof. Claim and every worker
+  update (`step`, `block`, `done`) must present that lease, and the caller must be the owner. A
+  second session is refused even with the same agent identity; an omitted, mismatched or unregistered
+  lease is refused. Re-claiming with the owning session is idempotent.
+- **Task ownership is not fleet permission.** Holding a lease grants nothing but the right to update
+  that task; spawn, SSH and fleet control are a separate enrolled permission (agent-link#3).
+- **Reassignment is explicit and authorized**: only the requester or the current owner may
+  `work assign` — following a task does not confer ownership. It releases the lease and returns the
+  task to the queue, so the new owner must claim it.
 - **State and event are one transaction**: a refused call writes neither.
 - Every change appends an `event` with a cursor, and sends one compact `status` message to the task's
   followers — so their listener wakes them instead of polling. The same records back the `work_*`

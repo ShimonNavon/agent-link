@@ -539,14 +539,35 @@ class Store:
             self.db.commit()
         return seq
 
+    def _verified_lease(self, actor: str, lease: str) -> str:
+        """A lease is the session id of a listener that is registered for this identity right now.
+        A caller-supplied label on its own is not proof that the session exists."""
+        lease = (lease or "").strip()
+        if not lease:
+            return ("a verified session lease is required: pass lease=<session id>"
+                    " (agent-link: --lease or AGENT_LINK_SESSION)")
+        with self.lock:
+            row = self.db.execute("SELECT * FROM listeners WHERE id=?", (actor,)).fetchone()
+        if row is None:
+            return (f"lease {lease} is not verified: {actor} has no registered listener;"
+                    f" start one with `agent-link listen --session {lease}`")
+        if row["session"] != lease:
+            return (f"lease {lease} is not verified for {actor}: its registered session is"
+                    f" {row['session'] or '(none)'}")
+        state = self._listener(row)
+        if not state["listening"]:
+            return (f"lease {lease} is not verified: the listener for {actor} is {state['state']}"
+                    f" and {state['age_seconds']}s old")
+        return ""
+
     def _lease_problem(self, row: sqlite3.Row, lease: str, action: str, actor: str) -> str:
         """A lease is the owning session id. It is checked on every worker mutation together with
         the owner, so the same agent identity in a second session is not the owner, another
         identity in the right session is not either, and a forgotten lease is refused."""
         lease = (lease or "").strip()
-        if not lease:
-            return (f"{action} requires the session lease it was claimed with: pass"
-                    f" lease=<session id> (agent-link: --lease or AGENT_LINK_SESSION)")
+        problem = self._verified_lease(actor, lease)
+        if problem:
+            return f"{action} refused: {problem}"
         if not row["lease"]:
             return (f"task {row['id']} has no lease; it must be claimed by a session before"
                     f" {action}")
@@ -555,13 +576,12 @@ class Store:
                     f" ({row['owner']}); {actor or 'nobody'}/session {lease} cannot {action}")
         return ""
 
-    def _claim_problem(self, row: sqlite3.Row, lease: str) -> str:
+    def _claim_problem(self, row: sqlite3.Row, lease: str, actor: str) -> str:
         if row["state"] in ("done", "cancelled"):
             return f"task {row['id']} is already {row['state']}"
-        lease = (lease or "").strip()
-        if not lease:
-            return ("a claim needs a verified session lease: pass lease=<session id>"
-                    " (agent-link: --lease or AGENT_LINK_SESSION)")
+        problem = self._verified_lease(actor, lease)
+        if problem:
+            return problem
         if row["lease"] and row["lease"] != lease:
             return (f"task {row['id']} is leased to session {row['lease']}"
                     f" ({row['owner']}); session {lease} cannot claim it")
@@ -576,12 +596,9 @@ class Store:
             raise ValueError("a claim needs a verified session lease: pass lease=<session id>"
                              " (agent-link: --lease or AGENT_LINK_SESSION)")
         row = self._task_row(task_id)
-        if row["lease"] and row["lease"] == lease:
-            pass  # the same session reclaiming its own task: idempotent
-        else:
-            problem = self._claim_problem(row, lease)
-            if problem:
-                raise ValueError(problem)
+        problem = self._claim_problem(row, lease, owner)
+        if problem:
+            raise ValueError(problem)
         steps = [s for s in (plan or []) if str(s).strip()]
         with self.lock:
             te = now()
@@ -704,15 +721,17 @@ class Store:
         return self._task(row)
 
     def task_assign(self, task_id, actor: str, owner: str) -> dict:
-        """Explicit, authorized reassignment: the requester, a follower, or the current owner.
-        It releases the lease, so only a fresh claim by the new owner can continue the work."""
+        """Explicit, authorized reassignment: the requester or the current owner. Following a task
+        is not ownership. It releases the lease, so only a fresh claim by the new owner continues.
+        Task ownership is separate from fleet-control permission: this grants no spawn or SSH."""
         if not owner:
             raise ValueError("assign needs an owner")
         row = self._task_row(task_id)
-        allowed = {row["requester"], *json.loads(row["watchers"] or "[]"), row["owner"]} - {""}
+        allowed = {row["requester"], row["owner"]} - {""}
         if actor not in allowed:
-            raise ValueError(f"task {row['id']} can only be reassigned by its requester, a follower"
-                            f" or its current owner ({', '.join(sorted(allowed)) or 'none'})")
+            raise ValueError(f"task {row['id']} can only be reassigned by its requester or its"
+                            f" current owner ({', '.join(sorted(allowed)) or 'none'}); following a"
+                            f" task does not grant task ownership")
         previous = {"owner": row["owner"], "lease": row["lease"]}
         with self.lock:
             self.db.execute("UPDATE tasks SET owner=?,lease='',state=CASE"

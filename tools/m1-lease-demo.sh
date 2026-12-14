@@ -45,6 +45,11 @@ trap cleanup EXIT
 printf 'work dir: %s\n' "$WORK"
 start_hub
 
+say "0. the worker registers its live session; a lease must belong to a real listener"
+curl -s -X POST "$AGENT_LINK_URL/v1/listen" -H 'Content-Type: application/json' \
+  -d '{"as":"worker-a","session":"ses_work_1","cli":"opencode","state":"idle"}' >/dev/null
+curl -s "$AGENT_LINK_URL/v1/listeners" | "$PY" -c 'import json,sys; [print("  %s session=%s state=%s listening=%s" % (l["id"], l["session"], l["state"], l["listening"])) for l in json.load(sys.stdin)["listeners"]]'
+
 say "1. synthetic ticket, assigned to one worker session"
 cli coord work open "M1 lease check" --outcome "one verified owner" --ticket "agent-link#2" \
   --follow coord --follow simon
@@ -66,6 +71,8 @@ refused "different identity, owner's lease, step" \
 omitted() { ( unset AGENT_LINK_SESSION OPENCODE_SESSION_ID; "$@" ); }
 refused "omitted lease, step" omitted cli worker-a work step 1 --note "sneak in"
 refused "stranger reassignment" cli somebody work assign 1 somebody
+refused "follower reassignment (following is not ownership)" cli simon work assign 1 simon
+refused "unregistered lease label" cli worker-c work claim 1 --lease ses_made_up --plan "x"
 EVENTS_BEFORE="$(cli coord work events --json --since 0 | "$PY" -c 'import json,sys; print(len(json.load(sys.stdin)["events"]))')"
 printf 'events after the refused calls: %s (unchanged)\n' "$EVENTS_BEFORE"
 
