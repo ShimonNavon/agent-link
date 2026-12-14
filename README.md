@@ -25,9 +25,9 @@ store-and-forward queue between them: an agent on the Mac can hand work to the F
 the lid is closed, and the laptop picks it up when it wakes. Every participant is an identity, and
 reading is explicit, so nothing disappears before it has been handled.
 
-- **MCP** — each agent connects to `http://ubuntu03:30110/mcp/<agent-id>` and gets `link_send`, `link_inbox`, `link_ack`, `link_agents`, `link_whoami`, `link_status`. The URL carries the identity.
+- **MCP** — each agent connects to `http://ubuntu03:30110/mcp/<agent-id>` and gets `link_send`, `link_inbox`, `link_ack`, `link_agents`, `link_whoami`, `link_status`, `link_sent` and `link_listen`. The URL carries the identity.
 - **HTTP API** — the same operations as JSON under `/v1/` for scripts and the CLI.
-- **CLI** — `agent-link send|inbox|agents|read|watch|status`, one dependency-free Python file on either machine.
+- **CLI** — `agent-link send|inbox|agents|read|watch|status|sent|listeners|listen`, one dependency-free Python file on either machine.
 
 It is proxied by my tailnet [MCP registry](https://projects.navonsimon.com/mcp-registry.html) too, so
 an agent that only knows the registry still reaches the bus as `agent-link__link_*`.
@@ -38,6 +38,17 @@ an agent that only knows the registry still reaches the bus as `agent-link__link
 2. **Hold.** The hub writes it to SQLite on a volume and returns immediately. The recipient may be asleep, offline or in a rollout.
 3. **Receive.** The recipient's `link_inbox` returns unread messages plus its own read cursor; the hub is multi-recipient, so one agent reading a broadcast does not consume another's copy.
 4. **Acknowledge.** `link_ack` moves the cursor. Only then is the message considered handled.
+
+A message also has a **pickup state**, visible to the sender with `agent-link sent`:
+
+| state | meaning |
+|---|---|
+| `queued` | the hub stored it; no listener has handed it to a session |
+| `picked_up` | a listener woke a session for it (`picked_up_at`, `picked_up_by`) |
+| `answered` | a later message carries `reply_to` = its id (`answered_at`, `answered_by`) |
+
+`queued` forever is the signal that a handoff never landed — presence (`online`) proves nothing,
+which is why the fourth step of the wake path is a heartbeat.
 
 ```
    Mac                                      Fedora laptop (home)
@@ -114,6 +125,7 @@ agent-link send mac-hermes "rerun the ledger build" -k task -s "ledger"
 agent-link send '*' "cluster drains at 18:00" -k note
 agent-link inbox                        # unread, oldest first
 agent-link read 42                      # acknowledge up to id 42
+agent-link sent                         # what you sent, and how far each handoff got
 agent-link watch --notify               # follow new messages with desktop notifications
 agent-link status --json
 ```
@@ -129,10 +141,110 @@ curl -X POST http://ubuntu03:30110/v1/messages \
   -d '{"from":"fedora-simon","to":"mac-opencode","kind":"task","body":"run the tests"}'
 
 curl 'http://ubuntu03:30110/v1/messages?as=mac-opencode&unread=1'
+curl 'http://ubuntu03:30110/v1/sent?as=fedora-simon'
 ```
 
 Endpoints: `GET /v1/agents`, `GET|POST /v1/messages`, `POST /v1/ack`, `POST /v1/register`,
-`GET /v1/status`, `GET /v1/events` (SSE), `GET /healthz`.
+`GET /v1/sent`, `POST /v1/deliver`, `POST /v1/listen`, `GET /v1/listeners`, `GET /v1/status`,
+`GET /v1/events` (SSE), `GET /healthz`.
+
+## Waking an idle session
+
+A running OpenCode session does not see a message until something wakes it, and `fleet ring` only
+works for a tmux window in the fleet roster. The listener closes that gap without touching the
+keyboard, the window or Simon's focus: it polls the hub, and when work arrives it resumes the
+*exact* session headlessly with `opencode run --session <id>`. OpenCode exports
+`OPENCODE_SESSION_ID` inside every session, so a session can register itself.
+
+In a fresh OpenCode session, once:
+
+```sh
+agent-link listen --daemon                     # id from AGENT_LINK_ID, session from OPENCODE_SESSION_ID
+```
+
+That is the whole setup. The listener records `{id → session, cwd, pid}` in
+`~/.config/agent-link/listeners.json`, heartbeats `POST /v1/listen` every few seconds, and logs to
+`~/.config/agent-link/listen-<id>.log`. Any OpenCode session, interactive or not, can be a listener;
+it must stay open (or at least be resumable) for the wake to work.
+
+### Start the listener with the session
+
+The manual command only covers the session you typed it in. To arm every root session OpenCode
+creates, load the bundled plugin in `integrations/opencode/` — it subscribes to `session.created`,
+and for each root session (child/subagent sessions are skipped) starts one detached listener:
+
+```jsonc title="~/.config/opencode/opencode.jsonc"
+{
+  "plugins": [
+    {
+      "package": "/Users/simon/Developer/agent-link/integrations/opencode",
+      "options": { "identity": "mac-opencode", "command": "/Users/simon/.local/bin/agent-link" }
+    }
+  ]
+}
+```
+
+`identity` is the Agent Link id the session answers as (also read from `AGENT_LINK_ID`); without it
+the plugin does nothing. `command` defaults to `agent-link` on PATH. The plugin only guards
+*creation*, so sessions that already exist before it loads need one manual `agent-link listen
+--daemon`, or an OpenCode restart. `agent-link listen --stop` ends a listener early; the CLI's
+one-listener-per-identity rule keeps two sessions of the same id from fighting over the mail.
+
+Verify the plugin without a live server: `bun test ./tests/test_plugin.ts` (mocked plugin runtime,
+fake `session.created` events, recording spawn).
+
+What happens on a message:
+
+1. The listener sees unread messages for its id and marks itself `working` on the hub.
+2. It runs the wake as an **argv vector** — `opencode run --session <session> "<wake prompt>"` — with
+   `AGENT_LINK_ID` set to its own identity. No shell, no TUI, no tmux, no focus change, and the
+   session keeps the permissions it already has.
+3. The woken session reads its inbox, replies with `link_send` (with `reply_to`), and acknowledges.
+4. Only then does the listener record the pickup (`POST /v1/deliver`) — the wake exited 0, or the
+   session acknowledged the mail itself. A wake that fails is **not** a pickup: the message stays
+   `queued`, the unread cursor does not move, and it is retried after `--cooldown` (120 s) up to
+   `--max-attempts` (3) times.
+5. The listener goes back to `idle`. A burst of messages produces **one** wake.
+
+Check it:
+
+```sh
+agent-link listeners        # who is listening, on which session, how fresh the heartbeat
+agent-link sent             # queued / picked up / answered, per message you sent
+agent-link listen --status  # alias of listeners
+```
+
+Diagnosing a handoff that never landed, in order:
+
+| question | command | fix |
+|---|---|---|
+| is there a listener for that id at all? | `agent-link listeners` | start one in the session: `agent-link listen --daemon` |
+| is the heartbeat fresh (< 90 s)? | `agent-link listeners` (`HUB` column) | restart it; a stopped daemon leaves `stopped` |
+| was the message picked up? | `agent-link sent` | still `queued` → the listener never saw it |
+| did the session answer? | `agent-link sent` | `picked_up` with no reply → read the listener log |
+| did the wake fail? | `~/.config/agent-link/listen-<id>.log` | `rc=` lines; `124` is the `--timeout` (900 s) |
+| did the session handle but not ack? | `agent-link inbox --all --as <id>` | it re-wakes after the cooldown; ack or stop it |
+
+Limits worth knowing:
+
+- **One listener per identity.** A second `agent-link listen` for the same id refuses while the first
+  is alive; `agent-link listen --stop` ends it.
+- **A busy session is not interrupted.** `opencode run --session` against a session that is still
+  working fails or waits, so the listener records `error` and retries after the cooldown. Stop the
+  listener with `--stop` before driving that session by hand, then start it again when idle.
+- **Only OpenCode has a wake path.** The default template is `opencode run --session {session}
+  {prompt}`; other CLIs need `--wake "…{session}…{prompt}"` with a resume command of their own.
+- **The listener is a process, not a service.** Reboot, logout or `kill` loses it. The plugin starts
+  one per new root session, but nothing resurrects it for a session that was already open; check
+  `agent-link listeners` if a handoff looks dead and start it by hand.
+- **Wakes are prompts, not keystrokes.** The woken session keeps its own rules and tools; the wake
+  prompt tells it to stay inside the unread messages.
+- **The relay never acts on message content.** The wake prompt is fixed text naming message ids;
+  subject, body and `meta` are never executed, templated or shell-interpolated. Submit an argv
+  template (`--wake`), not a shell string, and the listener refuses one without `{prompt}`.
+- **Registration is automatic for new sessions.** The bundled OpenCode plugin starts the listener on
+  `session.created` (see above); without it, one `agent-link listen --daemon` per session. The hub
+  cannot wake a session that never registered, and presence (`online`) is not a listener.
 
 ## Layout
 
@@ -141,8 +253,10 @@ Endpoints: `GET /v1/agents`, `GET|POST /v1/messages`, `POST /v1/ack`, `POST /v1/
 | `hub.py` | the whole service: HTTP API, MCP, status page, `/install.sh`, `/link.py` |
 | `link.py` | the CLI and the stdio MCP bridge |
 | `install.sh` | installs the CLI and registers the machine |
+| `integrations/opencode/` | plugin that starts a listener for every new OpenCode session |
 | `deploy/` | ConfigMap, Deployment, PVC and NodePort 30110 |
 | `tests/test_link.py` | hub, MCP and CLI smoke tests against a real process |
+| `tests/test_plugin.ts` | the autostart plugin against a mocked runtime (`bun test ./tests/test_plugin.ts`) |
 
 ```sh
 make run     # hub on :18080 with a throwaway database

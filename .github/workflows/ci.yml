@@ -19,3 +19,6 @@ jobs:
         run: python3 tests/test_link.py
       - name: Syntax check
         run: python3 -m py_compile hub.py link.py
+      - uses: oven-sh/setup-bun@v2
+      - name: Plugin test
+        run: bun test ./tests/test_plugin.ts

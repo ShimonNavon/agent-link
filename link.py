@@ -18,7 +18,9 @@ import argparse
 import json
 import os
 import platform
+import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -26,10 +28,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 DEFAULT_URL = "http://ubuntu03:30110"
 CONFIG = Path(os.environ.get("AGENT_LINK_CONFIG", Path.home() / ".config/agent-link/config.json"))
+STATE_DIR = Path(os.environ.get("AGENT_LINK_STATE", Path.home() / ".config/agent-link"))
+LISTENERS = STATE_DIR / "listeners.json"
 VERSION = "1.0.0"
 TIMEOUT = 15
 
@@ -230,8 +235,6 @@ def cmd_read(args) -> int:
     res = call("POST", "/v1/ack", {"as": ident, "up_to": int(up_to)}, ident=ident)
     print(f"{ident} read up to {res['cursor']}.")
     return 0
-
-
 def cmd_status(args) -> int:
     ident = identity(args)
     st = call("GET", "/v1/status")
@@ -284,6 +287,325 @@ def cmd_watch(args) -> int:
     except KeyboardInterrupt:
         print()
         return 0
+
+
+# ---------------------------------------------------------------- pickup and listening
+
+def say_state(state: str) -> str:
+    return {"queued": paint("33", "queued"), "picked_up": paint("36", "picked up"),
+            "answered": paint("32", "answered")}.get(state, state)
+
+
+def cmd_sent(args) -> int:
+    ident = identity(args)
+    data = call("GET", "/v1/sent?" + urllib.parse.urlencode({"as": ident,
+                                                             "limit": str(args.limit)}))
+    msgs = data["messages"]
+    if args.json:
+        print(json.dumps(msgs, indent=2))
+        return 0
+    if not msgs:
+        print(paint("2", "You have sent nothing yet."))
+        return 0
+    print(paint("2", f"{'ID':>5} {'TO':<22} {'KIND':<9} {'STATE':<11} {'WHEN':<10} SUBJECT"))
+    for m in msgs:
+        print(f"{m['id']:>5} {','.join(m['recipients'])[:22]:<22} {m['kind']:<9} "
+              f"{say_state(m['state']):<11} {rel(m['ts']):<10} {m['subject']}")
+    stuck = [m for m in msgs if m["state"] == "queued"]
+    if stuck:
+        print(paint("2", f"{len(stuck)} still queued: no listener has picked them up."))
+    return 0
+
+
+def load_listeners() -> dict:
+    try:
+        data = json.loads(LISTENERS.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_listeners(data: dict) -> None:
+    LISTENERS.parent.mkdir(parents=True, exist_ok=True)
+    tmp = LISTENERS.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    os.replace(tmp, LISTENERS)
+
+
+def cmd_listeners(args) -> int:
+    local = load_listeners()
+    try:
+        hub = call("GET", "/v1/listeners")["listeners"]
+    except SystemExit:
+        hub = []
+    if args.json:
+        print(json.dumps({"hub": hub, "local": local}, indent=2))
+        return 0
+    if not hub and not local:
+        print(paint("2", "No listeners. Start one in a session with: agent-link listen"))
+        return 0
+    print(paint("2", f"{'ID':<20} {'STATE':<9} {'HUB':<9} {'PID':<7} SESSION"))
+    seen = set()
+    for row in hub:
+        seen.add(row["id"])
+        state = paint("32", row["state"]) if row["listening"] else paint("31", row["state"])
+        print(f"{row['id']:<20} {state:<9} {row['age_seconds']:>6}s  "
+              f"{str(row.get('pid') or '-'):<7} {row.get('session') or '-'}")
+    for ident, row in sorted(local.items()):
+        if ident in seen:
+            continue
+        print(f"{ident:<20} {paint('2', 'local'):<9} {'-':>6}   {str(row.get('pid') or '-'):<7} "
+              f"{row.get('session') or '-'}")
+    return 0
+
+
+def wake_prompt(ident: str, msgs: list[dict]) -> str:
+    ids = ", ".join(str(m["id"]) for m in msgs)
+    last = msgs[-1]["id"]
+    return (f"Agent Link wake: {len(msgs)} unread message(s) for {ident} (ids {ids}). "
+            f"Call link_inbox as {ident} (or run `AGENT_LINK_ID={ident} agent-link inbox`), "
+            f"handle each message, reply with link_send kind=answer reply_to=<id> where an answer "
+            f"is owed, then acknowledge up to {last}. Stay inside those messages: no unrelated "
+            f"work, no new direction, and do not message Simon unless the message needs him.")
+
+
+def wake_argv(template: str, session: str, prompt: str, ident: str) -> list[str]:
+    """An argv vector, never a shell string: message text cannot become a command."""
+    argv = []
+    for part in shlex.split(template):
+        argv.append(part.replace("{session}", session).replace("{prompt}", prompt)
+                    .replace("{id}", ident))
+    return argv
+
+
+def default_wake(cli: str) -> str:
+    if cli == "opencode":
+        return "opencode run --session {session} {prompt}"
+    return ""
+
+
+def listener_pid_alive(pid) -> bool:
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def log_line(path: Path | None, text: str) -> None:
+    line = time.strftime("%Y-%m-%dT%H:%M:%S ") + text
+    print(text, flush=True)
+    if path:
+        try:
+            with path.open("a") as fh:
+                fh.write(line + "\n")
+        except OSError:
+            pass
+
+
+def listen_loop(ident: str, session: str, cli: str, cwd: str, wake: str, poll: float,
+                timeout: float, log: Path | None, once: bool, dry_run: bool,
+                max_attempts: int, cooldown: float) -> int:
+    pid = os.getpid()
+    running = {"up": True}
+    code = 0
+
+    def beat(new_state: str, detail: str = "") -> None:
+        try:
+            call("POST", "/v1/listen", {
+                "as": ident, "session": session, "cli": cli, "cwd": cwd, "pid": pid,
+                "state": new_state, "detail": detail}, ident=ident, timeout=8)
+        except SystemExit:
+            pass  # hub restarting: the next beat reconnects
+
+    def stop(signum, frame):  # noqa: ARG001 - signal signature
+        running["up"] = False
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    local = load_listeners()
+    local[ident] = {"session": session, "cli": cli, "cwd": cwd, "pid": pid,
+                    "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "log": str(log) if log else ""}
+    save_listeners(local)
+
+    handled: int = 0
+    attempts: dict[int, int] = {}
+    cooled: float = 0.0
+    last_beat: float = 0.0
+    if not dry_run:
+        beat("idle", "listener up")
+    log_line(log, f"listening as {ident} for {cli} session {session} (pid {pid}, poll {poll}s)")
+
+    while running["up"]:
+        if time.time() - last_beat > 20 and not dry_run:
+            beat("idle", "listener up")
+            last_beat = time.time()
+        try:
+            inbox = call("GET", "/v1/messages?" + urllib.parse.urlencode(
+                {"as": ident, "unread": "1", "limit": "20"}), ident=ident, timeout=10)
+        except SystemExit as exc:  # hub unreachable
+            log_line(log, f"hub unreachable: {exc}")
+            if once:
+                code = 1
+                break
+            beat("error", "hub unreachable")
+            time.sleep(poll)
+            continue
+
+        msgs = [m for m in inbox["messages"] if m["id"] > handled]
+        fresh = [m for m in msgs if attempts.get(m["id"], 0) < max_attempts]
+        now = time.time()
+        if fresh and now >= cooled:
+            ids = [m["id"] for m in fresh]
+            prompt = wake_prompt(ident, fresh)
+            argv = wake_argv(wake, session, prompt, ident)
+            log_line(log, f"{len(fresh)} unread: {ids} → waking session as {ident}")
+            if dry_run:
+                log_line(log, f"dry run, would run: {argv[0]} … ({len(prompt)} char prompt)")
+                cooled = time.time() + cooldown
+                if once:
+                    break
+                continue
+            beat("working", f"waking for {ids}")
+            last_beat = time.time()
+            started = time.time()
+            rc = 127
+            try:
+                proc = subprocess.run(argv, cwd=cwd or None,
+                                      env={**os.environ, "AGENT_LINK_ID": ident},
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      timeout=timeout)
+                rc = proc.returncode
+                tail = proc.stdout.decode(errors="replace").strip().splitlines()[-3:]
+                for line in tail:
+                    log_line(log, f"  wake: {line[:300]}")
+            except subprocess.TimeoutExpired:
+                log_line(log, f"wake timed out after {timeout}s; session may still be working")
+                rc = 124
+            except (OSError, ValueError) as exc:
+                log_line(log, f"wake failed to start: {exc}")
+            log_line(log, f"wake finished rc={rc} in {time.time() - started:.1f}s")
+
+            # Pickup is only real if the session ran, or it acknowledged the mail itself.
+            acked = False
+            try:
+                after = call("GET", "/v1/messages?" + urllib.parse.urlencode(
+                    {"as": ident, "unread": "1", "limit": "1"}), ident=ident, timeout=10)
+                acked = after["cursor"] >= max(ids)
+            except SystemExit:
+                pass
+            for mid in ids:
+                attempts[mid] = attempts.get(mid, 0) + 1
+            if rc == 0 or acked:
+                try:
+                    call("POST", "/v1/deliver", {"as": ident, "ids": ids,
+                                                 "via": f"listener:{cli}"}, ident=ident, timeout=10)
+                except SystemExit as exc:
+                    log_line(log, f"could not record pickup: {exc}")
+                handled = max(handled, max(ids))
+                cooled = time.time() + 2
+                beat("idle", f"picked up {ids}")
+            else:
+                cooled = time.time() + cooldown
+                log_line(log, f"wake did not confirm {ids}; retrying after {cooldown:.0f}s"
+                              f" (attempt {max(attempts.get(i, 0) for i in ids)}/{max_attempts})")
+                beat("error", f"wake rc={rc} for {ids}")
+            last_beat = time.time()
+            if once:
+                break
+            time.sleep(2)  # let the session ack before we look again
+            continue
+
+        if fresh and now < cooled:
+            if once:
+                break
+            time.sleep(min(poll, max(cooled - now, 0.2)))
+            continue
+        if msgs and not fresh and any(m["id"] > handled for m in msgs):
+            # out of wake attempts: say so once, then keep polling quietly
+            log_line(log, "unread work left but no wake attempts remain; fix by hand")
+            handled = max(m["id"] for m in msgs)
+        if once:
+            break
+        time.sleep(poll)
+
+    if not dry_run:
+        beat("stopped", "listener stopped")
+    local = load_listeners()
+    if local.get(ident, {}).get("pid") == pid:
+        local.pop(ident, None)
+        save_listeners(local)
+    log_line(log, "listener stopped")
+    return code
+
+
+def cmd_listen(args) -> int:
+    ident = identity(args)
+    if args.stop:
+        local = load_listeners()
+        row = local.get(ident)
+        if not row:
+            print(f"no local listener registered for {ident}")
+            return 1
+        if listener_pid_alive(row.get("pid")):
+            os.kill(int(row["pid"]), signal.SIGTERM)
+            print(f"sent SIGTERM to {ident} listener pid {row['pid']}")
+            return 0
+        local.pop(ident, None)
+        save_listeners(local)
+        print(f"{ident} listener was not running; cleared its record")
+        return 0
+    if args.status:
+        args.json = getattr(args, "json", False)
+        return cmd_listeners(args)
+
+    session = (args.session or os.environ.get("OPENCODE_SESSION_ID", "")).strip()
+    cli = (args.cli or ("opencode" if os.environ.get("OPENCODE") else "")).strip()
+    if not cli:
+        print("agent-link listen: pass --cli (opencode|codex|claude) or set it in args")
+        return 2
+    wake = args.wake or default_wake(cli)
+    if not wake:
+        print(f"agent-link listen: no default wake for '{cli}'; pass --wake \"…{{session}}…{{prompt}}\"")
+        return 2
+    if "{prompt}" not in wake:
+        print("agent-link listen: --wake must contain {prompt}")
+        return 2
+    if cli == "opencode" and not session:
+        print("agent-link listen: OpenCode needs --session (OPENCODE_SESSION_ID is set inside a session)")
+        return 2
+    local = load_listeners()
+    row = local.get(ident) or {}
+    if row.get("pid") and listener_pid_alive(row["pid"]) and int(row["pid"]) != os.getpid():
+        print(f"agent-link listen: {ident} already has a listener (pid {row['pid']}); "
+              f"stop it with: agent-link listen --stop")
+        return 1
+    log = Path(args.log).expanduser() if args.log else STATE_DIR / f"listen-{ident}.log"
+
+    if args.daemon:
+        pid = os.fork()
+        if pid:
+            print(f"listening as {ident} in the background (pid {pid})\n"
+                  f"  session {session or '-'} · {cli} · log {log}")
+            return 0
+        os.setsid()
+        log.parent.mkdir(parents=True, exist_ok=True)
+        quiet = os.open(os.devnull, os.O_RDWR)
+        os.dup2(quiet, 1)
+        os.dup2(quiet, 2)
+    print(f"listening as {ident} · {cli} · session {session or '-'} · cwd {args.cwd or os.getcwd()}")
+    print(paint("2", f"wake: {wake}\nlog: {log}"))
+    return listen_loop(ident, session, cli, args.cwd or os.getcwd(), wake, args.poll,
+                       args.timeout, log, args.once, args.dry_run, args.max_attempts,
+                       args.cooldown)
 
 
 def cmd_mcp(args) -> int:
@@ -384,6 +706,37 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--notify", action="store_true", help="also raise a desktop notification")
     common(sp)
     sp.set_defaults(func=cmd_watch)
+
+    sp = sub.add_parser("sent", help="messages you sent, with queued/picked up/answered state")
+    sp.add_argument("-n", "--limit", type=int, default=10)
+    sp.add_argument("--json", action="store_true")
+    common(sp)
+    sp.set_defaults(func=cmd_sent)
+
+    sp = sub.add_parser("listeners", help="who is listening for wakes, and on which session")
+    sp.add_argument("--json", action="store_true")
+    common(sp)
+    sp.set_defaults(func=cmd_listeners)
+
+    sp = sub.add_parser("listen", help="wake this idle session when a message arrives")
+    sp.add_argument("--session", help="session id to resume (OpenCode: OPENCODE_SESSION_ID)")
+    sp.add_argument("--cli", help="opencode|codex|claude (default: detect)")
+    sp.add_argument("--cwd", help="working directory for the wake (default: current)")
+    sp.add_argument("--wake", help="wake command with {session}, {prompt} placeholders")
+    sp.add_argument("--poll", type=float, default=3.0, help="seconds between inbox checks")
+    sp.add_argument("--timeout", type=float, default=900.0, help="max seconds per wake")
+    sp.add_argument("--cooldown", type=float, default=120.0,
+                    help="seconds before re-waking for the same unread burst")
+    sp.add_argument("--max-attempts", type=int, default=3, help="wakes per message")
+    sp.add_argument("--log", help="listener log file (default ~/.config/agent-link/listen-<id>.log)")
+    sp.add_argument("--once", action="store_true", help="one pass, then exit (for tests)")
+    sp.add_argument("--dry-run", action="store_true", help="record pickup but do not wake")
+    sp.add_argument("--daemon", action="store_true", help="detach and keep listening")
+    sp.add_argument("--status", action="store_true", help="show listeners and exit")
+    sp.add_argument("--stop", action="store_true", help="stop this identity's listener")
+    sp.add_argument("--json", action="store_true")
+    common(sp)
+    sp.set_defaults(func=cmd_listen)
 
     sp = sub.add_parser("mcp", help="stdio MCP server (for clients without remote MCP)")
     common(sp)
