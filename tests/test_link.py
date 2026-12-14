@@ -68,6 +68,16 @@ class HubTest(unittest.TestCase):
         again = http("GET", "/v1/messages?as=t1-fedora&unread=1&with=t1-mac")
         self.assertEqual(again["messages"], [])
 
+    def test_new_identity_finds_mail_past_the_scan_window(self):
+        for i in range(130):
+            http("POST", "/v1/messages", {"from": "t10-noise", "to": "t10-elsewhere",
+                                          "body": f"noise {i}"})
+        late = http("POST", "/v1/messages", {"from": "t10-mac", "to": "t10-fresh",
+                                             "body": "first mail for a new identity"})["message"]
+        inbox = http("GET", "/v1/messages?as=t10-fresh&unread=1&limit=20")
+        self.assertIn(late["id"], [m["id"] for m in inbox["messages"]])
+        self.assertEqual(inbox["messages"][-1]["body"], "first mail for a new identity")
+
     def test_broadcast_and_agents(self):
         http("POST", "/v1/messages", {"from": "t2-hermes", "to": "*", "body": "hello all"})
         inbox = http("GET", "/v1/messages?as=t2-opencode&unread=1")

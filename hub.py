@@ -213,20 +213,27 @@ class Store:
         cursor = self.cursor(ident)
         floor = cursor if unread_only else max(since_id, 0)
         scan = max(limit * 4, 100)
-        with self.lock:
-            rows = self.db.execute(
-                "SELECT * FROM messages WHERE id>? ORDER BY id ASC LIMIT ?", (floor, scan)
-            ).fetchall()
-        out = []
-        for r in rows:
-            recips = json.loads(r["recipients"])
-            if r["sender"] == ident:
-                continue
-            if "*" not in recips and ident not in recips:
-                continue
-            if with_id and with_id not in ("*", r["sender"]) and with_id not in recips:
-                continue
-            out.append(self._message(r))
+        out: list[dict] = []
+        last = floor
+        while len(out) < limit:
+            with self.lock:
+                rows = self.db.execute(
+                    "SELECT * FROM messages WHERE id>? ORDER BY id ASC LIMIT ?", (last, scan)
+                ).fetchall()
+            if not rows:
+                break
+            for r in rows:
+                last = r["id"]
+                recips = json.loads(r["recipients"])
+                if r["sender"] == ident:
+                    continue
+                if "*" not in recips and ident not in recips:
+                    continue
+                if with_id and with_id not in ("*", r["sender"]) and with_id not in recips:
+                    continue
+                out.append(self._message(r))
+            if len(rows) < scan:
+                break
         return self.annotate(out[-limit:])
 
     def cursor(self, ident: str) -> int:
