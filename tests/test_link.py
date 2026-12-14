@@ -79,12 +79,29 @@ class HubTest(unittest.TestCase):
         self.assertEqual(inbox["messages"][-1]["body"], "first mail for a new identity")
 
     def test_broadcast_and_agents(self):
+        http("POST", "/v1/register", {"id": "t2-opencode"})
         http("POST", "/v1/messages", {"from": "t2-hermes", "to": "*", "body": "hello all"})
         inbox = http("GET", "/v1/messages?as=t2-opencode&unread=1")
         self.assertTrue(any(m["from"] == "t2-hermes" for m in inbox["messages"]))
         agents = {a["id"] for a in http("GET", "/v1/agents")["agents"]}
         self.assertIn("t2-hermes", agents)
         self.assertIn("t2-opencode", agents)
+
+    def test_new_identity_does_not_get_older_broadcasts(self):
+        old = http("POST", "/v1/messages", {"from": "t11-mac", "to": "*",
+                                            "body": "broadcast before t11 joined"})["message"]
+        http("POST", "/v1/register", {"id": "t11-new"})
+        http("POST", "/v1/messages", {"from": "t11-mac", "to": "t11-new",
+                                      "body": "direct mail waiting"})
+        http("POST", "/v1/messages", {"from": "t11-mac", "to": "*",
+                                      "body": "broadcast after t11 joined"})
+        inbox = http("GET", "/v1/messages?as=t11-new&unread=1&limit=50")["messages"]
+        bodies = [m["body"] for m in inbox]
+        self.assertNotIn(old["body"], bodies)
+        self.assertIn("direct mail waiting", bodies)
+        self.assertIn("broadcast after t11 joined", bodies)
+        agents = {a["id"]: a for a in http("GET", "/v1/agents")["agents"]}
+        self.assertEqual(agents["t11-new"]["unread"], 2)
 
     def test_mcp_identity_and_tools(self):
         init = http("POST", "/mcp/t3-claude", {"jsonrpc": "2.0", "id": 1, "method": "initialize",
