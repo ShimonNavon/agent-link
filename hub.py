@@ -41,6 +41,8 @@ PRESENCE_SECONDS = float(os.environ.get("PRESENCE_SECONDS", "300"))
 LISTEN_SECONDS = float(os.environ.get("LISTEN_SECONDS", "90"))
 KINDS = {"note", "task", "question", "answer", "handoff", "result", "status"}
 LISTEN_STATES = {"idle", "working", "error", "stopped"}
+TASK_STATES = {"queued", "underway", "blocked", "review", "done", "cancelled"}
+STEP_STATES = {"pending", "active", "done", "skipped"}
 
 INSTRUCTIONS = (
     "agent-link is the message bus between Simon's Mac, the Fedora laptop (host 'home') and the "
@@ -93,6 +95,44 @@ CREATE TABLE IF NOT EXISTS listeners (
   detail TEXT NOT NULL DEFAULT '',
   since REAL NOT NULL,
   last_seen REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  outcome TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'queued',
+  owner TEXT NOT NULL DEFAULT '',
+  lease TEXT NOT NULL DEFAULT '',
+  requester TEXT NOT NULL DEFAULT '',
+  watchers TEXT NOT NULL DEFAULT '[]',
+  evidence TEXT NOT NULL DEFAULT '[]',
+  decision TEXT NOT NULL DEFAULT '',
+  ticket TEXT NOT NULL DEFAULT '',
+  created REAL NOT NULL,
+  updated REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_steps (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task INTEGER NOT NULL,
+  n INTEGER NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'pending',
+  note TEXT NOT NULL DEFAULT '',
+  created REAL NOT NULL,
+  updated REAL NOT NULL,
+  UNIQUE(task, n)
+);
+CREATE TABLE IF NOT EXISTS events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts REAL NOT NULL,
+  kind TEXT NOT NULL,
+  task INTEGER,
+  actor TEXT NOT NULL DEFAULT '',
+  detail TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS event_cursors (
+  participant TEXT PRIMARY KEY,
+  last_seq INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -415,12 +455,336 @@ class Store:
             rows = self.db.execute("SELECT * FROM listeners ORDER BY id").fetchall()
         return [self._listener(r) for r in rows]
 
-    def _max_id(self) -> int:
-        return self.db.execute("SELECT COALESCE(MAX(id),0) FROM messages").fetchone()[0]
+    # ---------- work ledger
+
+    def events_since(self, seq: int, limit: int = 100) -> list[dict]:
+        with self.lock:
+            rows = self.db.execute("SELECT * FROM events WHERE seq>? ORDER BY seq LIMIT ?",
+                                   (int(seq), limit)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["ts"] = iso(d["ts"])
+            d["detail"] = json.loads(d["detail"] or "{}")
+            out.append(d)
+        return out
+
+    def _task_row(self, task_id) -> sqlite3.Row:
+        try:
+            task_id = int(task_id)
+        except (TypeError, ValueError):
+            raise ValueError(f"bad task id {task_id!r}") from None
+        with self.lock:
+            row = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"no task {task_id}")
+        return row
+
+    def _task(self, row: sqlite3.Row) -> dict:
+        with self.lock:
+            steps = self.db.execute("SELECT * FROM task_steps WHERE task=? ORDER BY n",
+                                    (row["id"],)).fetchall()
+        d = dict(row)
+        d["age_seconds"] = round(now() - d["updated"], 1)
+        d["watchers"] = json.loads(d["watchers"] or "[]")
+        d["evidence"] = json.loads(d["evidence"] or "[]")
+        d["created"], d["updated"] = iso(d["created"]), iso(d["updated"])
+        out_steps = []
+        for s in steps:
+            st = dict(s)
+            st["created"], st["updated"] = iso(st["created"]), iso(st["updated"])
+            out_steps.append(st)
+        d["steps"] = out_steps
+        active = next((s["n"] for s in out_steps if s["state"] == "active"), None)
+        d["current_step"] = active
+        d["step_label"] = next((s["title"] or f"step {s['n']}" for s in out_steps
+                                if s["n"] == active), "")
+        return d
+
+    def tasks(self, state: str | None = None, limit: int = 50) -> list[dict]:
+        with self.lock:
+            if state:
+                rows = self.db.execute("SELECT * FROM tasks WHERE state=? ORDER BY updated DESC"
+                                       " LIMIT ?", (state, limit)).fetchall()
+            else:
+                rows = self.db.execute("SELECT * FROM tasks ORDER BY updated DESC LIMIT ?",
+                                       (limit,)).fetchall()
+        return [self._task(r) for r in rows]
+
+    def task_get(self, task_id) -> dict:
+        return self._task(self._task_row(task_id))
+
+    def _notify_task(self, row: sqlite3.Row, actor: str, line: str) -> None:
+        """A compact status message to the coordinator(s) watching this task, so their own
+        listener wakes them instead of polling. Never the actor themselves."""
+        watchers = [w for w in json.loads(row["watchers"] or "[]") if w and w != actor]
+        if not watchers:
+            return
+        for who in watchers:
+            try:
+                self.send(actor or "agent-link", who, "status",
+                          f"task {row['id']}: {row['title'][:60]}", line)
+            except ValueError:
+                continue
+
+    def task_open(self, requester: str, title: str, outcome: str = "", ticket: str = "",
+                  watchers=None) -> dict:
+        title = (title or "").strip()
+        if not title:
+            raise ValueError("a task needs a title")
+        watch = sorted({str(w).strip() for w in (watchers or [requester]) if str(w).strip()})
+        with self.lock:
+            te = now()
+            cur = self.db.execute(
+                "INSERT INTO tasks(title,outcome,requester,watchers,ticket,created,updated)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (title, outcome or "", requester or "", json.dumps(watch), ticket or "", te, te))
+            self.db.commit()
+            row = self._task_row(cur.lastrowid)
+        self._event("task.opened", row["id"], requester, {"title": title})
+        return self._task(row)
+
+    def _event_sql(self, kind: str, task: int | None, actor: str, detail: dict) -> int:
+        """Insert an event without committing: it belongs to the caller's transaction."""
+        cur = self.db.execute(
+            "INSERT INTO events(ts,kind,task,actor,detail) VALUES(?,?,?,?,?)",
+            (now(), kind, task, actor or "", json.dumps(detail, ensure_ascii=False)))
+        return cur.lastrowid
+
+    def _event(self, kind: str, task: int | None, actor: str, detail: dict) -> int:
+        with self.lock:
+            seq = self._event_sql(kind, task, actor, detail)
+            self.db.commit()
+        return seq
+
+    def _verified_lease(self, actor: str, lease: str) -> str:
+        """A lease is the session id of a listener that is registered for this identity right now.
+        A caller-supplied label on its own is not proof that the session exists."""
+        lease = (lease or "").strip()
+        if not lease:
+            return ("a verified session lease is required: pass lease=<session id>"
+                    " (agent-link: --lease or AGENT_LINK_SESSION)")
+        with self.lock:
+            row = self.db.execute("SELECT * FROM listeners WHERE id=?", (actor,)).fetchone()
+        if row is None:
+            return (f"lease {lease} is not verified: {actor} has no registered listener;"
+                    f" start one with `agent-link listen --session {lease}`")
+        if row["session"] != lease:
+            return (f"lease {lease} is not verified for {actor}: its registered session is"
+                    f" {row['session'] or '(none)'}")
+        state = self._listener(row)
+        if not state["listening"]:
+            return (f"lease {lease} is not verified: the listener for {actor} is {state['state']}"
+                    f" and {state['age_seconds']}s old")
+        return ""
+
+    def _lease_problem(self, row: sqlite3.Row, lease: str, action: str, actor: str) -> str:
+        """A lease is the owning session id. It is checked on every worker mutation together with
+        the owner, so the same agent identity in a second session is not the owner, another
+        identity in the right session is not either, and a forgotten lease is refused."""
+        lease = (lease or "").strip()
+        problem = self._verified_lease(actor, lease)
+        if problem:
+            return f"{action} refused: {problem}"
+        if not row["lease"]:
+            return (f"task {row['id']} has no lease; it must be claimed by a session before"
+                    f" {action}")
+        if lease != row["lease"] or actor != row["owner"]:
+            return (f"task {row['id']} is leased to session {row['lease']}"
+                    f" ({row['owner']}); {actor or 'nobody'}/session {lease} cannot {action}")
+        return ""
+
+    def _claim_problem(self, row: sqlite3.Row, lease: str, actor: str) -> str:
+        if row["state"] in ("done", "cancelled"):
+            return f"task {row['id']} is already {row['state']}"
+        problem = self._verified_lease(actor, lease)
+        if problem:
+            return problem
+        if row["lease"] and row["lease"] != lease:
+            return (f"task {row['id']} is leased to session {row['lease']}"
+                    f" ({row['owner']}); session {lease} cannot claim it")
+        return ""
+
+    def task_claim(self, task_id, owner: str, lease: str = "", plan=None,
+                   note: str = "") -> dict:
+        if not owner:
+            raise ValueError("a claim needs an owner")
+        lease = (lease or "").strip()
+        if not lease:
+            raise ValueError("a claim needs a verified session lease: pass lease=<session id>"
+                             " (agent-link: --lease or AGENT_LINK_SESSION)")
+        row = self._task_row(task_id)
+        problem = self._claim_problem(row, lease, owner)
+        if problem:
+            raise ValueError(problem)
+        steps = [s for s in (plan or []) if str(s).strip()]
+        with self.lock:
+            te = now()
+            for i, title in enumerate(steps, start=1):
+                existing = self.db.execute("SELECT id,state FROM task_steps WHERE task=? AND n=?",
+                                           (row["id"], i)).fetchone()
+                if existing is None:
+                    self.db.execute(
+                        "INSERT INTO task_steps(task,n,title,state,created,updated)"
+                        " VALUES(?,?,?,?,?,?)",
+                        (row["id"], i, str(title).strip(), "pending", te, te))
+                elif existing["state"] != "done":
+                    self.db.execute("UPDATE task_steps SET title=?,updated=? WHERE id=?",
+                                    (str(title).strip(), te, existing["id"]))
+            if steps:
+                first = self.db.execute(
+                    "SELECT id FROM task_steps WHERE task=? AND state!='done' ORDER BY n LIMIT 1",
+                    (row["id"],)).fetchone()
+                if first:
+                    self.db.execute("UPDATE task_steps SET state='active',updated=? WHERE id=?",
+                                    (te, first["id"]))
+            self.db.execute("UPDATE tasks SET owner=?,lease=?,state='underway',updated=?"
+                            " WHERE id=?", (owner, lease, te, row["id"]))
+            self._event_sql("task.claimed", row["id"], owner,
+                            {"owner": owner, "lease": lease, "plan": len(steps)})
+            self.db.commit()  # state and event land together or not at all
+            row = self._task_row(row["id"])
+        task = self._task(row)
+        step = task.get("step_label") or "no plan yet"
+        self._notify_task(row, owner, f"claimed by {owner} · {task['state']} · {step}")
+        return task
+
+    def task_step(self, task_id, actor: str, n=None, note: str = "",
+                  state: str = "", lease: str = "") -> dict:
+        row = self._task_row(task_id)
+        problem = self._lease_problem(row, lease, "update the step", actor)
+        if problem:
+            raise ValueError(problem)
+        task = self._task(row)
+        if n is None:
+            cur = task["current_step"]
+            nxt = next((s["n"] for s in task["steps"] if s["state"] == "pending"
+                        and (cur is None or s["n"] > cur)), None)
+            if nxt is None:
+                if cur:
+                    return self.task_step(task_id, actor, cur, note, "done", lease)
+                raise ValueError(f"task {row['id']} has no steps left to move to")
+            n = nxt
+        try:
+            n = int(n)
+        except (TypeError, ValueError):
+            raise ValueError(f"bad step number {n!r}") from None
+        at = next((s for s in task["steps"] if s["n"] == n), None)
+        if at is None:
+            raise ValueError(f"task {row['id']} has no step {n}")
+        state = (state or "active").lower()
+        if state not in STEP_STATES:
+            raise ValueError(f"step state must be one of {sorted(STEP_STATES)}")
+        with self.lock:
+            te = now()
+            if state == "active":
+                self.db.execute("UPDATE task_steps SET state='done',updated=?"
+                                " WHERE task=? AND state='active' AND n!=?", (te, row["id"], n))
+            self.db.execute("UPDATE task_steps SET state=?,note=?,updated=? WHERE task=? AND n=?",
+                            (state, note or at["note"], te, row["id"], n))
+            self.db.execute("UPDATE tasks SET state='underway',updated=? WHERE id=?",
+                            (te, row["id"]))
+            done = self.db.execute("SELECT COUNT(*) FROM task_steps WHERE task=? AND state='done'",
+                                   (row["id"],)).fetchone()[0]
+            total = self.db.execute("SELECT COUNT(*) FROM task_steps WHERE task=?",
+                                    (row["id"],)).fetchone()[0]
+            self._event_sql(f"step.{state}", row["id"], actor,
+                            {"step": n, "title": at["title"], "done": done, "total": total,
+                             "lease": lease})
+            self.db.commit()
+            row = self._task_row(row["id"])
+        self._notify_task(row, actor, f"step {n}/{total} {state}: {at['title'] or 'step ' + str(n)}"
+                                      + (f" — {note}" if note else ""))
+        return self._task(row)
+
+    def task_block(self, task_id, actor: str, reason: str, lease: str = "") -> dict:
+        if not (reason or "").strip():
+            raise ValueError("a block needs a reason (what decision is needed)")
+        row = self._task_row(task_id)
+        problem = self._lease_problem(row, lease, "block the task", actor)
+        if problem:
+            raise ValueError(problem)
+        with self.lock:
+            self.db.execute("UPDATE tasks SET state='blocked',decision=?,updated=? WHERE id=?",
+                            (reason.strip(), now(), row["id"]))
+            self._event_sql("task.blocked", row["id"], actor,
+                            {"reason": reason.strip(), "lease": lease})
+            self.db.commit()
+            row = self._task_row(row["id"])
+        self._notify_task(row, actor, f"BLOCKED — {reason.strip()}")
+        return self._task(row)
+
+    def task_done(self, task_id, actor: str, evidence=None, summary: str = "",
+                  lease: str = "") -> dict:
+        row = self._task_row(task_id)
+        problem = self._lease_problem(row, lease, "finish the task", actor)
+        if problem:
+            raise ValueError(problem)
+        with self.lock:
+            mark = json.loads(row["evidence"] or "[]")
+            for e in (evidence or []):
+                if str(e).strip() and str(e).strip() not in mark:
+                    mark.append(str(e).strip())
+            te = now()
+            self.db.execute("UPDATE tasks SET state='done',evidence=?,decision='',updated=?"
+                            " WHERE id=?", (json.dumps(mark), te, row["id"]))
+            self.db.execute("UPDATE task_steps SET state='done',updated=?"
+                            " WHERE task=? AND state='active'", (te, row["id"]))
+            self._event_sql("task.done", row["id"], actor,
+                            {"evidence": mark, "summary": summary, "lease": lease})
+            self.db.commit()
+            row = self._task_row(row["id"])
+        self._notify_task(row, actor, "DONE" + (f" — {summary}" if summary else "")
+                                  + (f" · {len(mark)} evidence" if mark else ""))
+        return self._task(row)
+
+    def task_assign(self, task_id, actor: str, owner: str) -> dict:
+        """Explicit, authorized reassignment: the requester or the current owner. Following a task
+        is not ownership. It releases the lease, so only a fresh claim by the new owner continues.
+        Task ownership is separate from fleet-control permission: this grants no spawn or SSH."""
+        if not owner:
+            raise ValueError("assign needs an owner")
+        row = self._task_row(task_id)
+        allowed = {row["requester"], row["owner"]} - {""}
+        if actor not in allowed:
+            raise ValueError(f"task {row['id']} can only be reassigned by its requester or its"
+                            f" current owner ({', '.join(sorted(allowed)) or 'none'}); following a"
+                            f" task does not grant task ownership")
+        previous = {"owner": row["owner"], "lease": row["lease"]}
+        with self.lock:
+            self.db.execute("UPDATE tasks SET owner=?,lease='',state=CASE"
+                            " WHEN state IN ('done','cancelled') THEN state ELSE 'queued' END,"
+                            " updated=? WHERE id=?", (owner, now(), row["id"]))
+            self._event_sql("task.assigned", row["id"], actor,
+                            {"owner": owner, "from": previous["owner"],
+                             "released_lease": previous["lease"]})
+            self.db.commit()
+            row = self._task_row(row["id"])
+        self._notify_task(row, actor, f"assigned to {owner} (queued)")
+        return self._task(row)
+
+    def task_watch(self, task_id, actor: str, add=None, remove=None) -> dict:
+        row = self._task_row(task_id)
+        watch = set(json.loads(row["watchers"] or "[]"))
+        for w in (add or [actor]):
+            if str(w).strip():
+                watch.add(str(w).strip())
+        for w in (remove or []):
+            watch.discard(str(w).strip())
+        with self.lock:
+            self.db.execute("UPDATE tasks SET watchers=?,updated=? WHERE id=?",
+                            (json.dumps(sorted(watch)), now(), row["id"]))
+            self.db.commit()
+            row = self._task_row(row["id"])
+        self._event("task.watch", row["id"], actor, {"watchers": sorted(watch)})
+        return self._task(row)
 
     def max_id(self) -> int:
         with self.lock:
             return self._max_id()
+
+    def _max_id(self) -> int:
+        return self.db.execute("SELECT COALESCE(MAX(id),0) FROM messages").fetchone()[0]
 
     def recent(self, limit: int = 20) -> list[dict]:
         with self.lock:
@@ -449,6 +813,41 @@ class Store:
 
 
 STORE: Store
+
+
+def task_line(t: dict) -> str:
+    """One line per task for a board or a voice summary."""
+    step = (f"step {t['current_step']}/{len(t['steps'])} {t['step_label']}"
+            if t["current_step"] else "no step")
+    age = t["age_seconds"]
+    when = (f"{int(age)}s" if age < 60 else f"{int(age // 60)}m" if age < 3600
+            else f"{int(age // 3600)}h")
+    bits = [f"[{t['id']}]", f'"{t["title"]}"', t["state"],
+            t["owner"] or "unowned", step, f"upd {when}"]
+    if t["state"] == "blocked" and t["decision"]:
+        bits.append(f"needs: {t['decision']}")
+    return " · ".join(bits)
+
+
+def task_text(t: dict) -> str:
+    """The full ledger entry: plan, every step, evidence and blocker."""
+    out = [task_line(t)]
+    if t["outcome"]:
+        out.append(f"  outcome: {t['outcome']}")
+    if t["ticket"]:
+        out.append(f"  ticket: {t['ticket']}")
+    for s in t["steps"]:
+        mark = {"done": "x", "active": ">", "skipped": "-"}.get(s["state"], " ")
+        note = f"  ({s['note']})" if s["note"] else ""
+        out.append(f"  {mark}{s['n']}. {s['title'] or 'step ' + str(s['n'])}"
+                   f" [{s['state']}] {s['updated']}{note}")
+    if t["evidence"]:
+        out.append("  evidence: " + "; ".join(t["evidence"]))
+    if t["decision"]:
+        out.append("  decision needed: " + t["decision"])
+    if t["watchers"]:
+        out.append("  followers: " + ", ".join(t["watchers"]))
+    return "\n".join(out)
 
 
 def message_text(m: dict) -> str:
@@ -555,6 +954,143 @@ TOOLS = [
                 "pid": {"type": "integer", "description": "Listener process id"},
                 "as": {"type": "string", "description": "Override your identity"},
             },
+        },
+    },
+    {
+        "name": "work_open",
+        "description": "Open a task on the fleet ledger: the ticket, the outcome wanted and who "
+                       "should hear about it. Use before handing work to an agent.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "One line: what the task is"},
+                "outcome": {"type": "string", "description": "What finished looks like"},
+                "ticket": {"type": "string", "description": "Issue or URL this came from"},
+                "watchers": {"type": "array", "items": {"type": "string"},
+                             "description": "Identities to notify (default: you)"},
+                "as": {"type": "string", "description": "Override your identity"},
+            },
+            "required": ["title"],
+        },
+    },
+    {
+        "name": "work_claim",
+        "description": "Claim a task and publish your plan as ordered steps. The claim is a lease: "
+                       "a second session cannot take the same task. Do this before you start work.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task": {"type": "integer"},
+                "plan": {"type": "array", "items": {"type": "string"},
+                         "description": "Your steps, in order, e.g. ['branch','implement','tests']"},
+                "note": {"type": "string", "description": "One line on what you are doing"},
+                "lease": {"type": "string", "description": "Your session id — required, verified"},
+                "as": {"type": "string", "description": "Override your identity"},
+            },
+            "required": ["task", "lease"],
+        },
+    },
+    {
+        "name": "work_step",
+        "description": "Move the ledger to the step you are starting or finishing. The previous "
+                       "active step is closed automatically; note is one line of evidence.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task": {"type": "integer"},
+                "n": {"type": "integer", "description": "Step number (default: the active one)"},
+                "note": {"type": "string", "description": "One line: what just happened / is next"},
+                "state": {"type": "string", "enum": ["active", "done", "skipped"]},
+                "lease": {"type": "string", "description": "The session lease you claimed with"},
+                "as": {"type": "string", "description": "Override your identity"},
+            },
+            "required": ["task", "lease"],
+        },
+    },
+    {
+        "name": "work_block",
+        "description": "Report a blocker and the decision you need. The coordinator is notified; "
+                       "the task stays blocked until someone answers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task": {"type": "integer"},
+                "reason": {"type": "string", "description": "What is needed, in one line"},
+                "lease": {"type": "string", "description": "The session lease you claimed with"},
+                "as": {"type": "string", "description": "Override your identity"},
+            },
+            "required": ["task", "reason", "lease"],
+        },
+    },
+    {
+        "name": "work_done",
+        "description": "Close a task with evidence (branch, PR, test result, deploy) and a one-line "
+                       "summary. The coordinator and any followers are notified.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task": {"type": "integer"},
+                "evidence": {"type": "array", "items": {"type": "string"}},
+                "summary": {"type": "string"},
+                "lease": {"type": "string", "description": "The session lease you claimed with"},
+                "as": {"type": "string", "description": "Override your identity"},
+            },
+            "required": ["task", "lease"],
+        },
+    },
+    {
+        "name": "work_list",
+        "description": "The board: tasks with owner, state, current step, age and any decision "
+                       "needed. Filter with state=queued|underway|blocked|review|done.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"state": {"type": "string"},
+                           "limit": {"type": "integer", "default": 20}},
+        },
+    },
+    {
+        "name": "work_get",
+        "description": "One task in full: outcome, owner, every step with timestamps and notes, "
+                       "evidence, blocker, followers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"task": {"type": "integer"}},
+            "required": ["task"],
+        },
+    },
+    {
+        "name": "work_events",
+        "description": "Progress events after a cursor: step changes, blockers, completions, "
+                       "claims. Follow the fleet without asking an agent what it is doing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"since": {"type": "integer", "default": 0},
+                           "limit": {"type": "integer", "default": 50}},
+        },
+    },
+    {
+        "name": "work_assign",
+        "description": "Put a task on an agent: sets the owner and returns it to the queue for "
+                       "that agent to claim and plan.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"task": {"type": "integer"},
+                           "owner": {"type": "string", "description": "Agent id"},
+                           "as": {"type": "string", "description": "Override your identity"}},
+            "required": ["task", "owner"],
+        },
+    },
+    {
+        "name": "work_follow",
+        "description": "Follow or unfollow a task: followers get a compact status message on every "
+                       "step change, blocker and completion, which wakes their listener.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"task": {"type": "integer"},
+                           "add": {"type": "array", "items": {"type": "string"}},
+                           "remove": {"type": "array", "items": {"type": "string"}},
+                           "as": {"type": "string", "description": "Override your identity"}},
+            "required": ["task"],
         },
     },
 ]
@@ -676,6 +1212,18 @@ class Handler(BaseHTTPRequestHandler):
                                         "messages": STORE.sent(ident, limit)})
             if path == "/v1/listeners":
                 return self._json(200, {"ok": True, "listeners": STORE.listeners()})
+            if path == "/v1/work/tasks":
+                state = (q.get("state", [""])[0] or "").lower() or None
+                limit = min(max(int(q.get("limit", ["50"])[0]), 1), 200)
+                return self._json(200, {"ok": True, "tasks": STORE.tasks(state, limit)})
+            if path.startswith("/v1/work/tasks/"):
+                return self._json(200, {"ok": True, "task": STORE.task_get(path.rsplit("/", 1)[-1])})
+            if path == "/v1/work/events":
+                seq = int(q.get("since", ["0"])[0])
+                limit = min(max(int(q.get("limit", ["100"])[0]), 1), 500)
+                events = STORE.events_since(seq, limit)
+                last = events[-1]["seq"] if events else seq
+                return self._json(200, {"ok": True, "events": events, "seq": last})
             if path == "/v1/status":
                 return self._json(200, STORE.status())
             return self._error(404, "not found")
@@ -732,6 +1280,42 @@ class Handler(BaseHTTPRequestHandler):
                                      str(body.get("state") or ""),
                                      str(body.get("detail") or ""))
                 return self._json(200, {"ok": True, "listener": row})
+            if path == "/v1/work/tasks":
+                ident = str(body.get("as") or body.get("from") or self._identity()).strip()
+                if not ident:
+                    return self._error(400, "as=<agent-id> is required")
+                STORE.touch(ident)
+                task = STORE.task_open(ident, body.get("title", ""), body.get("outcome", ""),
+                                       body.get("ticket", ""), body.get("watchers"))
+                return self._json(201, {"ok": True, "task": task})
+            if path.startswith("/v1/work/tasks/"):
+                parts = path.strip("/").split("/")
+                task_id, action = parts[3], (parts[4] if len(parts) > 4 else "")
+                ident = str(body.get("as") or body.get("from") or self._identity()).strip()
+                if not ident:
+                    return self._error(400, "as=<agent-id> is required")
+                STORE.touch(ident)
+                if action == "claim":
+                    task = STORE.task_claim(task_id, ident,
+                                            str(body.get("lease") or body.get("session") or ""),
+                                            body.get("plan"), str(body.get("note") or ""))
+                elif action == "step":
+                    task = STORE.task_step(task_id, ident, body.get("n"), body.get("note", ""),
+                                           body.get("state", ""), str(body.get("lease") or ""))
+                elif action == "block":
+                    task = STORE.task_block(task_id, ident, body.get("reason", ""),
+                                            str(body.get("lease") or ""))
+                elif action == "done":
+                    task = STORE.task_done(task_id, ident, body.get("evidence"),
+                                           body.get("summary", ""),
+                                           str(body.get("lease") or ""))
+                elif action == "assign":
+                    task = STORE.task_assign(task_id, ident, body.get("owner", ""))
+                elif action == "watch":
+                    task = STORE.task_watch(task_id, ident, body.get("add"), body.get("remove"))
+                else:
+                    return self._error(404, f"unknown task action '{action}'")
+                return self._json(200, {"ok": True, "task": task})
             if path == "/mcp" or path.startswith("/mcp/"):
                 return self._mcp(body)
             return self._error(404, "not found")
@@ -896,6 +1480,70 @@ class Handler(BaseHTTPRequestHandler):
                                  str(args.get("state") or ""), str(args.get("detail") or ""))
             return (f"{row['id']} listening: state={row['state']} cli={row['cli'] or '-'} "
                     f"session={row['session'] or '-'} age={row['age_seconds']}s"), False
+        if name == "work_open":
+            if not who:
+                raise ValueError("identity required; open /mcp/<your-id> or pass as")
+            t = STORE.task_open(who, args.get("title", ""), args.get("outcome", ""),
+                                args.get("ticket", ""), args.get("watchers"))
+            return task_text(t), False
+        if name == "work_claim":
+            if not who:
+                raise ValueError("identity required; open /mcp/<your-id> or pass as")
+            t = STORE.task_claim(args.get("task"), who,
+                                 str(args.get("lease") or ""), args.get("plan"),
+                                 str(args.get("note") or ""))
+            return task_text(t), False
+        if name == "work_step":
+            if not who:
+                raise ValueError("identity required; open /mcp/<your-id> or pass as")
+            t = STORE.task_step(args.get("task"), who, args.get("n"),
+                                str(args.get("note") or ""), str(args.get("state") or ""),
+                                str(args.get("lease") or ""))
+            return task_text(t), False
+        if name == "work_block":
+            if not who:
+                raise ValueError("identity required; open /mcp/<your-id> or pass as")
+            t = STORE.task_block(args.get("task"), who, str(args.get("reason") or ""),
+                                 str(args.get("lease") or ""))
+            return task_text(t), False
+        if name == "work_done":
+            if not who:
+                raise ValueError("identity required; open /mcp/<your-id> or pass as")
+            t = STORE.task_done(args.get("task"), who, args.get("evidence"),
+                                str(args.get("summary") or ""), str(args.get("lease") or ""))
+            return task_text(t), False
+        if name == "work_list":
+            tasks = STORE.tasks((args.get("state") or "").strip().lower() or None,
+                                min(int(args.get("limit", 20)), 200))
+            if not tasks:
+                return "The board is empty.", False
+            return "\n".join(task_line(t) for t in tasks), False
+        if name == "work_get":
+            return task_text(STORE.task_get(args.get("task"))), False
+        if name == "work_events":
+            events = STORE.events_since(int(args.get("since", 0)),
+                                        min(int(args.get("limit", 50)), 500))
+            if not events:
+                return "No events after that cursor.", False
+            lines = []
+            for e in events:
+                detail = e["detail"]
+                extra = (detail.get("summary") or detail.get("reason") or detail.get("step")
+                         or detail.get("owner") or "")
+                lines.append(f"{e['seq']} {e['ts']} {e['kind']}"
+                             + (f" task {e['task']}" if e["task"] else "")
+                             + f" by {e['actor']}" + (f" — {extra}" if extra else ""))
+            return "\n".join(lines), False
+        if name == "work_assign":
+            if not who:
+                raise ValueError("identity required; open /mcp/<your-id> or pass as")
+            return task_text(STORE.task_assign(args.get("task"), who,
+                                               str(args.get("owner") or ""))), False
+        if name == "work_follow":
+            if not who:
+                raise ValueError("identity required; open /mcp/<your-id> or pass as")
+            return task_text(STORE.task_watch(args.get("task"), who, args.get("add"),
+                                              args.get("remove"))), False
         raise ValueError(f"unknown tool {name}")
 
     # ---------- static

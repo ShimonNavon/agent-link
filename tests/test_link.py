@@ -109,7 +109,7 @@ class HubTest(unittest.TestCase):
         self.assertEqual(init["result"]["serverInfo"]["name"], "agent-link")
         tools = http("POST", "/mcp/t3-claude", {"jsonrpc": "2.0", "id": 2,
                                                  "method": "tools/list"})["result"]["tools"]
-        self.assertEqual(len(tools), 8)
+        self.assertEqual(len(tools), 18)
         sent = http("POST", "/mcp/t3-claude", {
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
             "params": {"name": "link_send", "arguments": {"to": "t3-hermes", "message": "ping"}}})
@@ -187,6 +187,162 @@ class HubTest(unittest.TestCase):
         self.assertEqual(m["picked_up_by"], "tb-far")
         self.assertEqual(m["picked_up_via"], "listener")
         self.assertIsNotNone(m["picked_up_at"])
+
+    def listen(self, who, session, state="idle"):
+        return http("POST", "/v1/listen", {"as": who, "session": session, "cli": "opencode",
+                                           "state": state})
+
+    def test_work_ledger(self):
+        t = http("POST", "/v1/work/tasks", {"as": "l-mac", "title": "fleet ledger",
+                                            "outcome": "the board shows current steps",
+                                            "ticket": "agent-link#3",
+                                            "watchers": ["l-mac", "l-boss"]})["task"]
+        self.assertEqual(t["state"], "queued")
+        self.assertIsNone(t["current_step"])
+        # no lease, no claim: a claim must name the session that will own the work
+        try:
+            http("POST", f"/v1/work/tasks/{t['id']}/claim", {
+                "as": "l-agent", "plan": ["read issue"]})
+            self.fail("a claim without a lease was accepted")
+        except urllib.error.HTTPError as exc:
+            self.assertEqual(exc.code, 400)
+            self.assertIn("lease", json.loads(exc.read())["error"])
+            exc.close()
+        self.listen("l-agent", "ses_1")
+        claimed = http("POST", f"/v1/work/tasks/{t['id']}/claim", {
+            "as": "l-agent", "lease": "ses_1",
+            "plan": ["read issue", "implement", "tests"]})["task"]
+        self.assertEqual(claimed["owner"], "l-agent")
+        self.assertEqual(claimed["state"], "underway")
+        self.assertEqual(claimed["current_step"], 1)
+        self.assertEqual([s["state"] for s in claimed["steps"]],
+                         ["active", "pending", "pending"])
+        stepped = http("POST", f"/v1/work/tasks/{t['id']}/step", {
+            "as": "l-agent", "lease": "ses_1", "note": "branch feat/work-ledger"})["task"]
+        self.assertEqual(stepped["current_step"], 2)
+        self.assertEqual([s["state"] for s in stepped["steps"]],
+                         ["done", "active", "pending"])
+        blocked = http("POST", f"/v1/work/tasks/{t['id']}/block", {
+            "as": "l-agent", "lease": "ses_1",
+            "reason": "deploy now or after review?"})["task"]
+        self.assertEqual(blocked["state"], "blocked")
+        self.assertIn("deploy now", blocked["decision"])
+        listed = http("GET", "/v1/work/tasks?state=blocked")["tasks"]
+        self.assertIn(t["id"], [x["id"] for x in listed])
+        done = http("POST", f"/v1/work/tasks/{t['id']}/done", {
+            "as": "l-agent", "lease": "ses_1",
+            "evidence": ["branch feat/work-ledger", "tests 12/12"],
+            "summary": "ledger core in place"})["task"]
+        self.assertEqual(done["state"], "done")
+        self.assertEqual(len(done["evidence"]), 2)
+        kinds = [e["kind"] for e in http("GET", "/v1/work/events?since=0")["events"]]
+        for kind in ("task.opened", "task.claimed", "step.active", "task.blocked",
+                     "task.done"):
+            self.assertIn(kind, kinds)
+        # followers were told as it went, from the ledger, without polling
+        told = [m for m in http("GET", "/v1/messages?as=l-boss&unread=1")["messages"]
+                if m["kind"] == "status" and "fleet ledger" in m["subject"]]
+        self.assertGreaterEqual(len(told), 3, "claim, step, block, done should notify a follower")
+        self.assertTrue(any("DONE" in m["body"] for m in told))
+        # and the same records are reachable over MCP for the coordinator
+        board = http("POST", "/mcp/l-coord", {
+            "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+            "params": {"name": "work_list", "arguments": {}}})
+        text = board["result"]["content"][0]["text"]
+        self.assertIn("fleet ledger", text)
+        self.assertIn("done", text)
+        full = http("POST", "/mcp/l-coord", {
+            "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+            "params": {"name": "work_get", "arguments": {"task": t["id"]}}})
+        self.assertIn("branch feat/work-ledger", full["result"]["content"][0]["text"])
+        ev = http("POST", "/mcp/l-coord", {
+            "jsonrpc": "2.0", "id": 23, "method": "tools/call",
+            "params": {"name": "work_events", "arguments": {"since": 0}}})
+        self.assertIn("task.done", ev["result"]["content"][0]["text"])
+
+    def test_work_lease(self):
+        t = http("POST", "/v1/work/tasks", {"as": "r-simon", "title": "lease regression",
+                                            "watchers": ["r-simon", "r-coord"]})["task"]
+        claim = lambda who, lease, plan=None: http(
+            "POST", f"/v1/work/tasks/{t['id']}/claim",
+            {"as": who, "lease": lease, "plan": plan or ["one", "two"]})
+        # the owning session may re-run its own claim
+        self.listen("w-one", "ses_a")
+        claim("w-one", "ses_a")
+        claim("w-one", "ses_a")
+        # a lease label with no live listener for that identity is not proof of anything
+        try:
+            claim("w-nobody", "ses_a")
+            self.fail("a claim was accepted from an identity with no registered listener")
+        except urllib.error.HTTPError as exc:
+            self.assertEqual(exc.code, 400)
+            self.assertIn("not verified", json.loads(exc.read())["error"])
+            exc.close()
+        # the same agent identity in another session cannot take the lease
+        for who, lease in (("w-one", "ses_b"), ("w-two", "ses_b"), ("w-one", "")):
+            try:
+                claim(who, lease)
+                self.fail(f"{who}/{lease or '(no lease)'} escaped a live lease")
+            except urllib.error.HTTPError as exc:
+                self.assertEqual(exc.code, 400)
+                self.assertIn("session", json.loads(exc.read())["error"])
+                exc.close()
+        # worker updates need that exact lease; a refusal writes no event
+        before = len(http("GET", "/v1/work/events?since=0")["events"])
+        for who, lease in (("w-one", ""), ("w-one", "ses_b"), ("w-two", "ses_a")):
+            for action in ("step", "block", "done"):
+                try:
+                    http("POST", f"/v1/work/tasks/{t['id']}/{action}",
+                         {"as": who, "lease": lease, "reason": "x", "summary": "x"})
+                    self.fail(f"{action} accepted {who}/{lease or '(no lease)'}")
+                except urllib.error.HTTPError as exc:
+                    self.assertEqual(exc.code, 400)
+                    exc.close()
+        self.assertEqual(len(http("GET", "/v1/work/events?since=0")["events"]), before,
+                         "a refused mutation must not append an event")
+        # reassignment is explicit and authorized: neither a stranger nor a follower may move it
+        for who in ("w-nine", "r-coord"):
+            try:
+                http("POST", f"/v1/work/tasks/{t['id']}/assign",
+                     {"as": who, "owner": who})
+                self.fail(f"{who} reassigned the task without authority")
+            except urllib.error.HTTPError as exc:
+                self.assertEqual(exc.code, 400)
+                self.assertIn("requester", json.loads(exc.read())["error"])
+                exc.close()
+        # the requester may reassign; it releases the lease and returns the task to the queue
+        moved = http("POST", f"/v1/work/tasks/{t['id']}/assign",
+                     {"as": "r-simon", "owner": "w-two"})["task"]
+        self.assertEqual(moved["state"], "queued")
+        self.assertEqual(moved["owner"], "w-two")
+        self.assertEqual(moved["lease"], "")
+        try:
+            http("POST", f"/v1/work/tasks/{t['id']}/step",
+                 {"as": "w-one", "lease": "ses_a"})
+            self.fail("the released session still mutated the task")
+        except urllib.error.HTTPError as exc:
+            self.assertEqual(exc.code, 400)
+            exc.close()
+        # and only a fresh claim by the new owner continues it
+        self.listen("w-two", "ses_c")
+        reclaim = claim("w-two", "ses_c", ["one", "two"])
+        self.assertEqual(reclaim["task"]["lease"], "ses_c")
+        self.assertEqual(reclaim["task"]["current_step"], 1)
+        # the current owner may hand off explicitly
+        handed = http("POST", f"/v1/work/tasks/{t['id']}/assign",
+                      {"as": "w-two", "owner": "w-three"})["task"]
+        self.assertEqual(handed["owner"], "w-three")
+        self.assertEqual(handed["lease"], "")
+        # replay is ordered and cursor-respecting
+        events = http("GET", "/v1/work/events?since=0")["events"]
+        seqs = [e["seq"] for e in events]
+        self.assertEqual(seqs, sorted(seqs))
+        self.assertEqual(len(seqs), len(set(seqs)))
+        middle = seqs[len(seqs) // 2]
+        later = http("GET", f"/v1/work/events?since={middle}")["events"]
+        self.assertTrue(later)
+        self.assertGreater(later[0]["seq"], middle)
+        self.assertTrue(all(e["seq"] > middle for e in later))
 
     def test_listener_registration(self):
         http("POST", "/v1/listen", {"as": "t6-opencode", "session": "ses_test", "cli": "opencode",

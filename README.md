@@ -246,6 +246,49 @@ Limits worth knowing:
   `session.created` (see above); without it, one `agent-link listen --daemon` per session. The hub
   cannot wake a session that never registered, and presence (`online`) is not a listener.
 
+## The work ledger
+
+Agents declare a plan before they start and keep the ledger current as they go, so a coordinator
+never has to interrupt a busy agent to ask what it is doing.
+
+```sh
+agent-link work open "Wire the fleet ledger" --ticket agent-link#3 --follow mac-chatgpt
+agent-link work claim 1 --plan "read issue,implement,tests" --lease ses_abc   # plan + lease
+agent-link work step 1 --note "branch up" --lease ses_abc                     # closes step 1
+agent-link work block 1 "deploy now or after review?" --lease ses_abc         # needs a decision
+agent-link work done 1 --evidence "branch feat/work-ledger" --lease ses_abc
+agent-link work list            # the board: owner, state, current step, age, decision
+agent-link work events --since 0
+```
+
+- State: `queued · underway · blocked · review · done`. Steps: `pending · active · done · skipped`.
+- A claim is a **verified lease**: `--lease <session id>` (default `$AGENT_LINK_SESSION`, then
+  `$OPENCODE_SESSION_ID`). The id must belong to a listener the hub knows is live for that identity
+  (`POST /v1/listen` heartbeat); a caller-supplied label alone is not proof. Claim and every worker
+  update (`step`, `block`, `done`) must present that lease, and the caller must be the owner. A
+  second session is refused even with the same agent identity; an omitted, mismatched or unregistered
+  lease is refused. Re-claiming with the owning session is idempotent.
+- **Task ownership is not fleet permission.** Holding a lease grants nothing but the right to update
+  that task; spawn, SSH and fleet control are a separate enrolled permission (agent-link#3).
+- **Reassignment is explicit and authorized**: only the requester or the current owner may
+  `work assign` — following a task does not confer ownership. It releases the lease and returns the
+  task to the queue, so the new owner must claim it.
+- **State and event are one transaction**: a refused call writes neither.
+- Every change appends an `event` with a cursor, and sends one compact `status` message to the task's
+  followers — so their listener wakes them instead of polling. The same records back the `work_*`
+  MCP tools and `GET /v1/work/tasks`, `/v1/work/events`.
+
+MCP: `work_open`, `work_claim`, `work_step`, `work_block`, `work_done`, `work_list`, `work_get`,
+`work_events`, `work_assign`, `work_follow`.
+
+`tools/m1-lease-demo.sh` runs the whole story against a disposable local hub: one synthetic ticket,
+a busy worker's current step read from the ledger, the three ways a second session is refused, an
+ordered replay from a cursor, the same state and events after a hub restart, and the existing
+inbox/wake path still working.
+
+The live board on the Fedora screen and the coordinator summary are the next milestone (agent-link#3,
+M4); this release is the durable record and the tools.
+
 ## Layout
 
 | path | what |
